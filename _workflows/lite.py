@@ -1,0 +1,231 @@
+"""MerLean Lite workflow: NL-first exploration, route scouting, skeptic debate, and targeted Seele certificates up to SILVER."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from hmz.flows import Agent, FilesEnvMixin, FlowContext, ShellEnvMixin
+
+from _core.plan_store import PlanStore
+from _core.research_grade import GradeEngine, GradeLevel, GradeRecord
+from _seele.runtime import SeeleClient
+from _workflows.schemas import AuditVerdict, CompileFixReport, RoutePitch
+
+DEFAULT_LITE_ANGLES: tuple[str, ...] = (
+    "algebraic-identity",
+    "extremal-invariant",
+    "known-theorem-specialization",
+)
+
+PLAN_STORE_PATH = ".merlean/plan_store.json"
+GRADE_RECORD_PATH = ".merlean/grade_record.json"
+NL_PROOF_PATH = ".merlean/lite_proof.md"
+
+
+async def _cold_audit(
+    auditor: Agent,
+    prompt: str,
+    *,
+    env: Any,
+) -> AuditVerdict:
+    session = await auditor.spawn()
+    return await auditor.run(
+        prompt,
+        session=session,
+        env=env,
+        output_schema=AuditVerdict,
+    )
+
+
+async def run_lite(
+    task: str,
+    *,
+    planner: Agent,
+    explorer: Agent,
+    auditor: Agent,
+    prover: Agent | None,
+    workspace: ShellEnvMixin & FilesEnvMixin,
+    seele: SeeleClient | None,
+    ctx: FlowContext,
+    angles: tuple[str, ...] = DEFAULT_LITE_ANGLES,
+    max_debate_rounds: int = 3,
+    certificate_file: str = "MerLean/Certificate.lean",
+    enable_seele_certificate: bool = True,
+) -> dict[str, Any]:
+    """Run MerLean Lite: NL-first proof + skeptic debate + optional Seele certificate (max SILVER).
+
+    Structurally cannot record GOLD: only BRONZE (skeptic-cleared NL proof) or SILVER
+    (skeptic-cleared NL proof + clean targeted Seele Lean certificate) may be recorded.
+    """
+    state = ctx.state
+    plan_store = await PlanStore.load_from_env(
+        workspace, PLAN_STORE_PATH, project_id="merlean-lite"
+    )
+    grade_engine = GradeEngine(strict_axioms=True)
+
+    # Step 1: Parallel route scouting (resumable)
+    if state is not None and "pitches" in state:
+        pitches = [RoutePitch.model_validate(p) for p in state["pitches"]]
+    else:
+
+        async def _scout(angle: str) -> RoutePitch:
+            session = await explorer.spawn()
+            prompt = (
+                f"TASK:\n{task}\n\n"
+                f"ANGLE: {angle}\n"
+                "Pitch ONE concrete mathematical representation and skeleton."
+            )
+            return await explorer.run(
+                prompt,
+                session=session,
+                env=workspace,
+                output_schema=RoutePitch,
+            )
+
+        pitches = list(await asyncio.gather(*(_scout(a) for a in angles)))
+        for pitch in pitches:
+            plan_store.add_note(
+                topic=f"route:{pitch.route}",
+                content=pitch.representation,
+                kind="dead_end" if pitch.viability == "dead-angle" else "belief",
+                evidence=f"angle={pitch.angle}; viability={pitch.viability}",
+            )
+        await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
+        if state is not None:
+            state["pitches"] = [p.model_dump() for p in pitches]
+
+    viable_pitches = [p for p in pitches if p.viability != "dead-angle"]
+    chosen = viable_pitches[0] if viable_pitches else pitches[0]
+
+    # Step 2 & 3: NL proof drafting + adversarial skeptic debate loop
+    start_round = (
+        int(state["debate_round"])
+        if state is not None and "debate_round" in state
+        else 0
+    )
+    nl_proof = (
+        str(state["nl_proof"]) if state is not None and "nl_proof" in state else ""
+    )
+    skeptic_passed = (
+        bool(state["skeptic_passed"])
+        if state is not None and "skeptic_passed" in state
+        else False
+    )
+    prior_objections: list[str] = (
+        list(state["prior_objections"])
+        if state is not None and "prior_objections" in state
+        else []
+    )
+    conditions: list[str] = (
+        list(state["conditions"]) if state is not None and "conditions" in state else []
+    )
+
+    if skeptic_passed:
+        grade_engine.record_audit_evidence(
+            kind="skeptic_audit",
+            passed=True,
+            summary="resumed skeptic-cleared NL proof",
+        )
+
+    for round_idx in range(start_round, max(1, max_debate_rounds)):
+        if skeptic_passed:
+            break
+        planner_session = await planner.spawn()
+        draft_prompt = (
+            f"TASK:\n{task}\n\n"
+            f"CHOSEN ROUTE: {chosen.route} ({chosen.angle})\n"
+            f"REPRESENTATION: {chosen.representation}\n"
+            f"SKELETON: {chosen.skeleton}\n"
+        )
+        if prior_objections:
+            draft_prompt += "\nPRIOR SKEPTIC OBJECTIONS TO REPAIR:\n" + "\n".join(
+                f"- {obj}" for obj in prior_objections
+            )
+        nl_proof = await planner.run(
+            draft_prompt, session=planner_session, env=workspace
+        )
+        await workspace.write(NL_PROOF_PATH, nl_proof.encode("utf-8"))
+
+        skeptic_prompt = (
+            f"DOSSIER / TASK:\n{task}\n\n"
+            f"NL PROOF DRAFT (round {round_idx + 1}):\n{nl_proof}\n\n"
+            f"PRIOR OBJECTIONS: {prior_objections}\n"
+            "Attack every step for validity, interface lies, circularity, and hidden hypotheses."
+        )
+        verdict = await _cold_audit(auditor, skeptic_prompt, env=workspace)
+        grade_engine.record_audit_evidence(
+            kind="skeptic_audit",
+            passed=verdict.passed,
+            summary=verdict.summary or f"skeptic round {round_idx + 1}",
+            payload=verdict.model_dump(),
+        )
+        conditions = list(dict.fromkeys([*conditions, *verdict.conditions_detected]))
+        skeptic_passed = verdict.passed
+        prior_objections = list(verdict.objections)
+
+        if state is not None:
+            state["debate_round"] = round_idx + 1
+            state["nl_proof"] = nl_proof
+            state["skeptic_passed"] = skeptic_passed
+            state["prior_objections"] = prior_objections
+            state["conditions"] = conditions
+
+    # Step 4: Optional targeted Seele Lean certificate (upgrades BRONZE -> SILVER, never GOLD)
+    certificate_passed = False
+    seele_summary: str | None = None
+    if (
+        skeptic_passed
+        and enable_seele_certificate
+        and prover is not None
+        and seele is not None
+    ):
+        search_res = await seele.search(chosen.route, top_k=5)
+        prover_session = await prover.spawn()
+        cert_prompt = (
+            f"Write a targeted Lean 4 certificate in `{certificate_file}` for:\n{task}\n\n"
+            f"NL PROOF:\n{nl_proof}\n\n"
+            f"SEELE SEARCH HITS: {[h.model_dump() for h in search_res.hits]}\n"
+            "Ensure zero sorry and standard Lean 4 axioms only."
+        )
+        await prover.run(
+            cert_prompt,
+            session=prover_session,
+            env=workspace,
+            output_schema=CompileFixReport,
+        )
+        build_res = await seele.build(certificate_file)
+        ev = grade_engine.verify_seele_evidence(
+            build_res, summary=f"targeted Lite certificate: {certificate_file}"
+        )
+        certificate_passed = ev.passed
+        seele_summary = ev.summary
+
+    # Step 5: Record grade (structurally capped at SILVER by GradeEngine)
+    achieved_grade: GradeLevel
+    if skeptic_passed and certificate_passed:
+        achieved_grade = "SILVER"
+    elif skeptic_passed:
+        achieved_grade = "BRONZE"
+    else:
+        achieved_grade = "UNGRADED"
+
+    record: GradeRecord = grade_engine.record_grade(
+        target_id=chosen.route,
+        grade=achieved_grade,
+        workflow="lite",
+        conditions=conditions,
+    )
+    await GradeEngine.save_record_to_env(workspace, GRADE_RECORD_PATH, record)
+    await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
+
+    return {
+        "workflow": "lite",
+        "grade": record.grade,
+        "route": chosen.route,
+        "skeptic_passed": skeptic_passed,
+        "certificate_passed": certificate_passed,
+        "seele_summary": seele_summary,
+        "conditions": record.conditions,
+        "record_hash": record.record_hash,
+    }

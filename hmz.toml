@@ -1,0 +1,36 @@
+format = "0"
+type = "flow"
+id = "merlean_flow"
+name = "MerLean Flow"
+description = "MerLean 2.0 (Lite, Heavy, Paper-writing) as Humanize flows backed by Seele."
+url = "git+https://github.com/humanfia/merlean-flow"
+
+[entries.lite]
+function = "__init__:lite"
+name = "MerLean Lite"
+description = "NL-first mathematical research with route scouting, adversarial skeptic debate, and targeted Seele Lean certificates up to SILVER."
+
+[entries.heavy]
+function = "__init__:heavy"
+name = "MerLean Heavy"
+description = "Full MerLean 2.0 auto-research with faithful formalization, target freeze, multi-route portfolio racing, parallel compile-fix, cold-start audits, and GOLD gating."
+
+[entries.prove]
+function = "__init__:prove"
+name = "MerLean Prove"
+description = "Fill sorry/admit obligations in existing Lean 4 files while preserving anchored theorem signatures and strict axiom policy."
+
+[entries.formalize]
+function = "__init__:formalize"
+name = "MerLean Formalize"
+description = "Extract a supplied natural-language proof or paper into the plan store and close the full dependency cone in Lean 4 to GOLD."
+
+[entries.translate]
+function = "__init__:translate"
+name = "MerLean Translate"
+description = "Statement-only Lean 4 translation with back-translation and vacuity auditing (explicitly unproved, no grade awarded)."
+
+[entries.paper_writing]
+function = "__init__:paper_writing"
+name = "MerLean Paper Writing"
+description = "Isolated manuscript composition, -vN refinement, and read-only audit preserving recorded research grades and declared conditions."
