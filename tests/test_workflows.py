@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from hmz.sdk.faking import FakeAgentDriver, FakeEnvDriver, run_fake
 
-from _core.research_grade import GradePolicyError, GradeRecord
+from _core.research_grade import AnchorMismatchError, GradePolicyError, GradeRecord
 from tests.kit import loaded, make_seele_handler
 
 
@@ -422,3 +422,250 @@ async def test_lite_flow_resumability_with_journal(tmp_path: Path) -> None:
     )
     assert resumed["grade"] == "BRONZE"
     assert resumed["route"] == "route-a"
+
+
+async def test_prove_multiline_let_theorems_in_lake_project_and_disk_anchor_guard() -> (
+    None
+):
+    ds_submission = (
+        "import Mathlib\n"
+        "import ChallengeDeps\n"
+        "namespace Submission\n"
+        "theorem derived_direct_summand (A : Type*) [CommRing A]\n"
+        "    (X : Type*) :\n"
+        "    let phi : A := default\n"
+        "    phi = phi := by\n"
+        "  sorry\n"
+        "theorem direct_summand (B : Type*) [CommRing B] :\n"
+        "    True := by\n"
+        "  sorry\n"
+        "end Submission\n"
+    )
+    ds_split_ok = {
+        "status": "failed",
+        "modules": [
+            {
+                "name": "Challenge",
+                "state": "failed",
+                "messages": [
+                    {
+                        "severity": "error",
+                        "file": "Challenge.lean",
+                        "pos": {"line": 10, "column": 2},
+                        "text": "declaration uses 'sorry'",
+                    }
+                ],
+            },
+            {"name": "Submission", "state": "built", "messages": []},
+            {"name": "Solution", "state": "built", "messages": []},
+        ],
+        "files": [
+            {"file": "Challenge.lean", "status": "failed", "clean": False},
+            {"file": "Submission.lean", "status": "ok", "clean": True},
+            {"file": "Solution.lean", "status": "ok", "clean": True},
+        ],
+    }
+
+    prover_turns = 0
+
+    def _prover_reply(_prompt: str, **_kw: Any) -> str:
+        nonlocal prover_turns
+        prover_turns += 1
+        assert "SEELE_ENV: SEELE_ENDPOINT=tcp://127.0.0.1:41999" in _prompt
+        assert "ALL_FROZEN_DECLS_IN_FILE:" in _prompt
+        return _compile_fix_reply(
+            file="Submission.lean",
+            decl="derived_direct_summand",
+            signature="",
+        )
+
+    res = await run_fake(
+        loaded("prove"),
+        "Prove both holes in Submission.lean",
+        agents={
+            "prover": FakeAgentDriver(reply=_prover_reply),
+            "explorer": FakeAgentDriver(reply=_route_pitch()),
+            "auditor": FakeAgentDriver(reply=_audit_verdict(True)),
+        },
+        local=FakeEnvDriver(
+            files={
+                "lakefile.toml": 'name = "direct_summand"\n',
+                "Submission.lean": ds_submission,
+            },
+            run=make_seele_handler(build_responses=[ds_split_ok]),
+        ),
+        params={
+            "target_files": "Submission.lean",
+            "seele_endpoint": "tcp://127.0.0.1:41999",
+        },
+    )
+    assert res["workflow"] == "prove"
+    assert res["grade"] == "GOLD"
+    assert res["all_proved"] is True
+    assert prover_turns == 1
+
+    # Tampering with an anchored declaration on disk raises AnchorMismatchError even if report.signature == "".
+    from _core.research_grade import GradeEngine
+    from _workflows.heavy import _extract_anchored_decls, _verify_on_disk_file_anchors
+
+    class _StubFilesEnv:
+        def __init__(self, content: str) -> None:
+            self._content = content.encode("utf-8")
+
+        async def read(self, _path: str) -> bytes:
+            return self._content
+
+        async def write(self, _path: str, data: bytes) -> None:
+            self._content = data
+
+    extracted = dict(_extract_anchored_decls(ds_submission))
+    assert "derived_direct_summand" in extracted
+    assert "direct_summand" in extracted
+
+    tampered = ds_submission.replace("phi = phi", "True")
+    engine = GradeEngine()
+    engine.freeze_anchor(
+        decl_name="derived_direct_summand",
+        lean_file="Submission.lean",
+        signature=extracted["derived_direct_summand"],
+    )
+    with pytest.raises(AnchorMismatchError, match="signature drift"):
+        await _verify_on_disk_file_anchors(
+            "Submission.lean",
+            workspace=_StubFilesEnv(tampered),
+            grade_engine=engine,
+            require_present=True,
+        )
+
+
+async def test_heavy_with_target_files_freezes_existing_decls_and_handles_qualified_spec() -> (
+    None
+):
+    ds_submission = (
+        "import Mathlib\n"
+        "namespace Submission\n"
+        "theorem derived_direct_summand (A : Type*) [CommRing A] : True := by\n"
+        "  sorry\n"
+        "theorem direct_summand (A : Type*) [CommRing A] (B : Type*) : True := by\n"
+        "  sorry\n"
+        "end Submission\n"
+    )
+    qualified_spec = _json_reply(
+        {
+            "target_id": "T_ds",
+            "target_decl": "Submission.direct_summand",
+            "target_file": "Submission.lean",
+            "target_signature": "theorem Submission.direct_summand (A B : Type*) [CommRing A] : True",
+            "conditions": [],
+            "nodes": [
+                {
+                    "id": "L_helper",
+                    "title": "Helper",
+                    "statement": "lemma helper_lem : True",
+                    "lean_file": "Submission/Helpers.lean",
+                    "lean_decl": "helper_lem",
+                    "node_class": "ROUTINE",
+                    "deps": [],
+                },
+                {
+                    "id": "T_ds",
+                    "title": "Direct summand",
+                    "statement": "theorem Submission.direct_summand : True",
+                    "lean_file": "Submission.lean",
+                    "lean_decl": "Submission.direct_summand",
+                    "node_class": "TARGET",
+                    "deps": ["L_helper"],
+                },
+            ],
+        }
+    )
+    build_seq = [
+        # L_helper builds cleanly while Submission.lean still has sorry
+        {
+            "status": "failed",
+            "modules": [
+                {"name": "Submission.Helpers", "state": "built", "messages": []},
+                {
+                    "name": "Submission",
+                    "state": "built",
+                    "messages": [
+                        {
+                            "severity": "warning",
+                            "file": "Submission.lean",
+                            "pos": {"line": 4, "column": 2},
+                            "text": "declaration uses 'sorry'",
+                        }
+                    ],
+                },
+            ],
+            "files": [
+                {"file": "Submission/Helpers.lean", "status": "ok", "clean": True},
+                {"file": "Submission.lean", "status": "ok", "clean": False},
+                {"file": "Solution.lean", "status": "ok", "clean": False},
+            ],
+        },
+        # T_ds builds Submission.lean + Solution.lean cleanly
+        {
+            "status": "failed",
+            "modules": [
+                {"name": "Challenge", "state": "failed", "messages": []},
+                {"name": "Submission.Helpers", "state": "cached", "messages": []},
+                {"name": "Submission", "state": "built", "messages": []},
+                {"name": "Solution", "state": "built", "messages": []},
+            ],
+            "files": [
+                {"file": "Challenge.lean", "status": "failed", "clean": False},
+                {"file": "Submission/Helpers.lean", "status": "ok", "clean": True},
+                {"file": "Submission.lean", "status": "ok", "clean": True},
+                {"file": "Solution.lean", "status": "ok", "clean": True},
+            ],
+        },
+        # Final target_files verification build
+        {
+            "status": "failed",
+            "modules": [
+                {"name": "Challenge", "state": "failed", "messages": []},
+                {"name": "Submission.Helpers", "state": "cached", "messages": []},
+                {"name": "Submission", "state": "cached", "messages": []},
+                {"name": "Solution", "state": "cached", "messages": []},
+            ],
+            "files": [
+                {"file": "Challenge.lean", "status": "failed", "clean": False},
+                {"file": "Submission/Helpers.lean", "status": "ok", "clean": True},
+                {"file": "Submission.lean", "status": "ok", "clean": True},
+                {"file": "Solution.lean", "status": "ok", "clean": True},
+            ],
+        },
+    ]
+
+    res = await run_fake(
+        loaded("heavy"),
+        "Prove both holes in Submission.lean",
+        agents={
+            "planner": FakeAgentDriver(reply=qualified_spec),
+            "prover": FakeAgentDriver(
+                reply=_compile_fix_reply(
+                    file="Submission.lean",
+                    decl="Submission.direct_summand",
+                    signature="paraphrased freeform signature in json",
+                )
+            ),
+            "explorer": FakeAgentDriver(reply=_route_pitch()),
+            "auditor": FakeAgentDriver(reply=_audit_verdict(True)),
+        },
+        local=FakeEnvDriver(
+            files={
+                "lakefile.toml": 'name = "direct_summand"\n',
+                "Submission.lean": ds_submission,
+            },
+            run=make_seele_handler(build_responses=build_seq),
+        ),
+        params={
+            "angles": "algebraic-identity",
+            "target_files": "Submission.lean",
+            "seele_endpoint": "tcp://127.0.0.1:41999",
+        },
+    )
+    assert res["workflow"] == "heavy"
+    assert res["grade"] == "GOLD"
+    assert res["cone_proved"] is True

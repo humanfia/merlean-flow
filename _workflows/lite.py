@@ -184,6 +184,7 @@ async def run_lite(
         prover_session = await prover.spawn()
         cert_prompt = (
             f"Write a targeted Lean 4 certificate in `{certificate_file}` for:\n{task}\n\n"
+            f"SEELE_ENV: {seele.shell_env_assignment()}\n"
             f"NL PROOF:\n{nl_proof}\n\n"
             f"SEELE SEARCH HITS: {[h.model_dump() for h in search_res.hits]}\n"
             "Ensure zero sorry and standard Lean 4 axioms only."

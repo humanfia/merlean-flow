@@ -257,6 +257,10 @@ class HeavyParams(_SeeleParams):
         default=DEFAULT_HEAVY_ANGLES,
         description="Strategic angles for Phase B multi-route portfolio scouting.",
     )
+    target_files: tuple[str, ...] = Field(
+        default=(),
+        description="Optional existing Lean 4 target files whose theorem signatures must be preserved.",
+    )
     max_parallel_routes: int = Field(
         default=2,
         ge=1,
@@ -281,6 +285,11 @@ class HeavyParams(_SeeleParams):
     def _validate_angles(cls, v: Any) -> tuple[str, ...]:
         parsed = _parse_tuple_of_strings(v)
         return parsed or DEFAULT_HEAVY_ANGLES
+
+    @field_validator("target_files", mode="before")
+    @classmethod
+    def _validate_target_files(cls, v: Any) -> tuple[str, ...]:
+        return _parse_tuple_of_strings(v)
 
 
 class FormalizeParams(_SeeleParams):
@@ -457,6 +466,7 @@ async def heavy(
             seele=seele,
             ctx=ctx,
             angles=params.angles,
+            target_files=params.target_files,
             max_parallel_routes=params.max_parallel_routes,
             max_parallel_nodes=params.max_parallel_nodes,
             max_compile_attempts=params.max_compile_attempts,

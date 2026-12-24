@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
-from hmz.flows import ExecResult
+from hmz.flows import EnvFileNotFound, ExecResult
 
-from _seele.runtime import SeeleClient, open_seele
+from _seele.runtime import (
+    SeeleBuildResult,
+    SeeleClient,
+    SeeleMessage,
+    SeeleModuleResult,
+    open_seele,
+)
 
 
 class _StubShellEnv:
@@ -203,3 +212,259 @@ async def test_open_seele_all_four_tiers(monkeypatch: Any) -> None:
         assert c4.endpoint.startswith("unix://")
     assert any(cmd[:3] == ["seele", "manager", "start"] for cmd in ws4.commands)
     assert any(cmd[:3] == ["seele", "worker", "stop"] for cmd in ws4.commands)
+
+
+async def test_seele_search_parses_real_query_result_openrpc_payload() -> None:
+    query_results_payload = [
+        {
+            "query": "IsRegularRing direct summand",
+            "verdict": "candidates",
+            "unknown_words": [],
+            "hits": [
+                {
+                    "doc": 42,
+                    "score": 0.95,
+                    "exact": False,
+                    "literal": False,
+                    "missing": [],
+                    "name": "IsRegularRing.of_polynomial",
+                    "module": "Mathlib.RingTheory.Regular.IsRegularRing",
+                    "statement": "theorem IsRegularRing.of_polynomial (A : Type*) : True",
+                    "metadata": None,
+                    "source": None,
+                    "dataset": "mathlib",
+                    "row": 7,
+                },
+                {
+                    "doc": 99,
+                    "score": 0.81,
+                    "exact": False,
+                    "literal": False,
+                    "missing": [],
+                    "name": None,
+                    "module": None,
+                    "statement": "instance : Additive F",
+                    "metadata": {"labels": ["sheaf"]},
+                    "source": "library",
+                    "dataset": "library",
+                    "row": 1,
+                },
+            ],
+        }
+    ]
+    env = _StubShellEnv(
+        lambda argv: ExecResult(0, json.dumps(query_results_payload), "")
+    )
+    client = SeeleClient(env, endpoint="tcp://127.0.0.1:29500")
+    res = await client.search("IsRegularRing direct summand", top_k=5)
+    assert res.error is None
+    assert len(res.hits) == 2
+    assert res.hits[0].name == "IsRegularRing.of_polynomial"
+    assert (
+        res.hits[0].signature
+        == "theorem IsRegularRing.of_polynomial (A : Type*) : True"
+    )
+    assert res.hits[0].source == "mathlib"
+    assert res.hits[0].doc == ""
+    assert res.hits[1].name == "(unnamed)"
+    assert res.hits[1].source == "library"
+
+
+def test_seele_axiom_regex_catches_protocol_not_allowed_message() -> None:
+    res = SeeleBuildResult(
+        status="failed",
+        modules=[
+            SeeleModuleResult(
+                name="Submission",
+                state="failed",
+                messages=[
+                    SeeleMessage(
+                        severity="error",
+                        file="Submission.lean",
+                        line=10,
+                        column=1,
+                        text="'direct_summand' depends on axioms that are not allowed: badAx1, badAx2",
+                    )
+                ],
+            )
+        ],
+    )
+    assert res.non_standard_axioms == ["badAx1", "badAx2"]
+    assert res.is_clean_kernel_proof is False
+
+
+async def test_open_seele_resolves_service_spec_and_endpoint_file(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    ep_file = tmp_path / "bridge.endpoint"
+    ep_file.write_text("tcp://127.0.0.1:38123\n", encoding="utf-8")
+    ws = _StubShellEnv(lambda argv: ExecResult(0, "", ""))
+    async with open_seele(ws, seele_endpoint=f"@{ep_file}") as c_file:
+        assert c_file.tier == "existing"
+        assert c_file.endpoint == "tcp://127.0.0.1:38123"
+
+    events: list[str] = []
+
+    class _FakeServiceSession:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.endpoint = "tcp://127.0.0.1:41999"
+
+        async def __aenter__(self) -> _FakeServiceSession:
+            events.append(f"enter:{self.name}")
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            events.append(f"exit:{self.name}")
+
+    fake_pkg = types.ModuleType("hmzprover")
+    fake_svc_pkg = types.ModuleType("hmzprover.seele_service")
+    fake_client_mod = types.ModuleType("hmzprover.seele_service.client")
+    fake_client_mod.SeeleServiceSession = _FakeServiceSession  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hmzprover", fake_pkg)
+    monkeypatch.setitem(sys.modules, "hmzprover.seele_service", fake_svc_pkg)
+    monkeypatch.setitem(sys.modules, "hmzprover.seele_service.client", fake_client_mod)
+
+    async with open_seele(ws, seele_endpoint="@service:ds-flows") as c_svc:
+        assert c_svc.tier == "existing"
+        assert c_svc.endpoint == "tcp://127.0.0.1:41999"
+        assert events == ["enter:ds-flows"]
+    assert events == ["enter:ds-flows", "exit:ds-flows"]
+
+
+async def test_lake_project_build_scopes_submission_and_ignores_challenge_sorry() -> (
+    None
+):
+    class _LakeStubEnv(_StubShellEnv):
+        async def read(self, path: str) -> bytes:
+            if path == "lakefile.toml":
+                return b'name = "direct_summand"\n'
+            raise EnvFileNotFound(path)
+
+    split_responses = [
+        # Call 1: Submission.lean still fails, Challenge.lean also has template sorry
+        {
+            "status": "failed",
+            "modules": [
+                {
+                    "name": "Challenge",
+                    "state": "failed",
+                    "messages": [
+                        {
+                            "severity": "error",
+                            "file": "Challenge.lean",
+                            "pos": {"line": 47, "column": 2},
+                            "text": "declaration uses 'sorry'",
+                        }
+                    ],
+                },
+                {
+                    "name": "Submission",
+                    "state": "failed",
+                    "messages": [
+                        {
+                            "severity": "error",
+                            "file": "Submission.lean",
+                            "pos": {"line": 53, "column": 2},
+                            "text": "unsolved goals",
+                        }
+                    ],
+                },
+            ],
+            "files": [
+                {"file": "Challenge.lean", "status": "failed", "clean": False},
+                {"file": "Submission.lean", "status": "failed", "clean": False},
+                {"file": "Solution.lean", "status": "failed", "clean": False},
+            ],
+        },
+        # Call 2: Submission.lean + Solution.lean both ok/clean while Challenge.lean keeps sorry
+        {
+            "status": "failed",
+            "modules": [
+                {
+                    "name": "Challenge",
+                    "state": "failed",
+                    "messages": [
+                        {
+                            "severity": "error",
+                            "file": "Challenge.lean",
+                            "pos": {"line": 47, "column": 2},
+                            "text": "declaration uses 'sorry'",
+                        }
+                    ],
+                },
+                {"name": "ChallengeDeps", "state": "cached", "messages": []},
+                {"name": "Submission", "state": "built", "messages": []},
+                {"name": "Solution", "state": "built", "messages": []},
+            ],
+            "files": [
+                {"file": "Challenge.lean", "status": "failed", "clean": False},
+                {"file": "Submission.lean", "status": "ok", "clean": True},
+                {"file": "Solution.lean", "status": "ok", "clean": True},
+            ],
+        },
+    ]
+
+    def _handler(argv: list[str]) -> ExecResult:
+        payload = split_responses.pop(0)
+        return ExecResult(1, json.dumps(payload), "")
+
+    env = _LakeStubEnv(_handler)
+    client = SeeleClient(env, endpoint="tcp://127.0.0.1:41999")
+
+    fail_res = await client.build("Submission.lean")
+    assert env.commands[0][-1] == "."
+    assert fail_res.status == "failed"
+    assert [m.file for m in fail_res.all_messages] == ["Submission.lean"]
+
+    ok_res = await client.build("Submission.lean")
+    assert ok_res.status == "ok"
+    assert ok_res.is_clean_kernel_proof is True
+    assert [m.name for m in ok_res.modules] == [
+        "ChallengeDeps",
+        "Submission",
+        "Solution",
+    ]
+
+
+async def test_lake_project_build_scopes_helper_module_while_submission_still_has_sorry() -> (
+    None
+):
+    class _LakeStubEnv(_StubShellEnv):
+        async def read(self, path: str) -> bytes:
+            if path == "lakefile.toml":
+                return b'name = "direct_summand"\n'
+            raise EnvFileNotFound(path)
+
+    helper_ok_while_submission_has_sorry = {
+        "status": "failed",
+        "modules": [
+            {"name": "Submission.Helpers", "state": "built", "messages": []},
+            {
+                "name": "Submission",
+                "state": "built",
+                "messages": [
+                    {
+                        "severity": "warning",
+                        "file": "Submission.lean",
+                        "pos": {"line": 54, "column": 2},
+                        "text": "declaration uses 'sorry'",
+                    }
+                ],
+            },
+        ],
+        "files": [
+            {"file": "Submission/Helpers.lean", "status": "ok", "clean": True},
+            {"file": "Submission.lean", "status": "ok", "clean": False},
+            {"file": "Solution.lean", "status": "ok", "clean": False},
+        ],
+    }
+    env = _LakeStubEnv(
+        lambda _argv: ExecResult(
+            1, json.dumps(helper_ok_while_submission_has_sorry), ""
+        )
+    )
+    client = SeeleClient(env, endpoint="tcp://127.0.0.1:41999")
+    helper_res = await client.build("Submission/Helpers.lean")
+    assert helper_res.status == "ok"
+    assert helper_res.is_clean_kernel_proof is True
