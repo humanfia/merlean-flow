@@ -90,3 +90,38 @@ def test_paper_writing_contract() -> None:
     params_cls = declared.params
     assert params_cls().mode == "compose"
     assert params_cls(mode="audit", version=3, file_ext="md").version == 3
+
+
+def test_online_websearch_preserved_and_deny_paths_narrowing() -> None:
+    from hmz.flows import Access
+
+    from __init__ import Auditor, Explorer, Planner, Prover, Writer
+
+    for role_cls in (Planner, Prover, Explorer, Auditor, Writer):
+        assert role_cls._permission.network is True
+
+    narrowed_planner = Planner.with_deny_paths(
+        "/opt/sibling_benchmarks", "./Challenge.lean"
+    )
+    perm = narrowed_planner._permission
+    assert perm.network is True
+    assert perm.access("/opt/sibling_benchmarks") == Access.NONE
+    assert perm.access("/opt/sibling_benchmarks/ds/Solution.lean") == Access.NONE
+    assert perm.access(".") == Access.WRITE
+    assert perm.access("./Submission.lean") == Access.WRITE
+    assert perm.access("./Challenge.lean") == Access.NONE
+    assert Permission(preset="workspace-write", network=True).covers(perm)
+
+    ro_perm = Explorer.permission_for(deny_paths=("/opt/sibling_benchmarks",))
+    assert ro_perm.network is True
+    assert ro_perm.access("/opt/sibling_benchmarks") == Access.NONE
+    assert ro_perm.access(".") == Access.READ
+    assert Permission(preset="read-only", network=True).covers(ro_perm)
+
+    heavy_defaults = loaded("heavy").describe().params()
+    assert heavy_defaults.max_parallel_nodes == 8
+    assert heavy_defaults.max_compile_attempts == 6
+    assert heavy_defaults.max_parallel_routes == 3
+    prove_defaults = loaded("prove").describe().params(target_files="Submission.lean")
+    assert prove_defaults.max_parallel_nodes == 8
+    assert prove_defaults.max_compile_attempts == 6

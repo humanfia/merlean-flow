@@ -5,12 +5,19 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+from contextlib import AsyncExitStack
 from typing import Any
 
 from hmz.flows import Agent, EnvFileNotFound, FilesEnvMixin, FlowContext, ShellEnvMixin
 
 from _core.plan_store import PlanNode, PlanStore
-from _core.research_grade import GradeEngine, GradeRecord, WorkflowKind
+from _core.research_grade import (
+    AnchorMismatchError,
+    GradeEngine,
+    GradeRecord,
+    WorkflowKind,
+    normalize_signature,
+)
 from _seele.runtime import SeeleClient
 from _workflows.schemas import (
     AuditVerdict,
@@ -18,6 +25,7 @@ from _workflows.schemas import (
     ExploreReport,
     FormalizationSpec,
     RoutePitch,
+    run_structured,
 )
 
 PLAN_STORE_PATH = ".merlean/plan_store.json"
@@ -29,10 +37,107 @@ DEFAULT_HEAVY_ANGLES: tuple[str, ...] = (
     "extremal-exchange",
 )
 
-_DECL_RE = re.compile(
-    r"(?m)^(?:theorem|lemma|def)\s+([A-Za-z0-9_.']+)([^\n]*?):=\s*by\b"
+_DECL_BOUNDARY_RE = re.compile(
+    r"(?m)^[ \t]*(?:@\[[^\]]*\]\s+)*(?:(?:noncomputable|private|protected|scoped|local)\s+)*"
+    r"(theorem|lemma|def|abbrev|instance|axiom|opaque|structure|class|inductive|end|namespace|section)\b"
+    r"(?:\s+([A-Za-z0-9_.']+))?"
 )
 _SORRY_TOKEN_RE = re.compile(r"\b(?:sorry|admit)\b")
+
+
+def _strip_lean_comments(source: str) -> str:
+    """Strip ``/- ... -/`` block comments and ``-- ...`` line comments preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    depth = 0
+    while i < n:
+        if source.startswith("/-", i):
+            depth += 1
+            out.append("  ")
+            i += 2
+            continue
+        if depth > 0:
+            if source.startswith("-/", i):
+                depth -= 1
+                out.append("  ")
+                i += 2
+            else:
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            continue
+        if source.startswith("--", i):
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        out.append(source[i])
+        i += 1
+    return "".join(out)
+
+
+def _split_decl_header(chunk: str) -> str | None:
+    """Return text before the declaration's body ``:=`` (skipping ``let ... := ...`` in types)."""
+    depth = 0
+    in_let_lhs = False
+    i = 0
+    n = len(chunk)
+    while i < n:
+        ch = chunk[i]
+        if ch in "([{":
+            depth += 1
+            i += 1
+            continue
+        if ch in ")]}":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0:
+            if chunk.startswith(":=", i):
+                if in_let_lhs:
+                    in_let_lhs = False
+                    i += 2
+                    continue
+                return chunk[:i]
+            if (i == 0 or not (chunk[i - 1].isalnum() or chunk[i - 1] == "_")) and (
+                chunk.startswith("let", i)
+                and (i + 3 < n and not (chunk[i + 3].isalnum() or chunk[i + 3] == "_"))
+            ):
+                in_let_lhs = True
+                i += 3
+                continue
+        i += 1
+    return None
+
+
+def _extract_anchored_decls(source: str) -> list[tuple[str, str]]:
+    """Extract ``(decl_name, canonical_signature)`` across single- or multi-line declarations."""
+    cleaned = _strip_lean_comments(source)
+    matches = list(_DECL_BOUNDARY_RE.finditer(cleaned))
+    decls: list[tuple[str, str]] = []
+    for idx, match in enumerate(matches):
+        kind = match.group(1)
+        name = match.group(2)
+        if kind not in ("theorem", "lemma", "def") or not name:
+            continue
+        body_start = match.end()
+        body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(cleaned)
+        header_rest = _split_decl_header(cleaned[body_start:body_end])
+        if header_rest is None:
+            continue
+        sig = normalize_signature(f"{kind} {name}{header_rest}")
+        decls.append((name, sig))
+    return decls
+
+
+def _decl_exists_in_source(source: str, decl_name: str) -> bool:
+    """Return True if ``decl_name`` (short or qualified) matches a theorem/lemma/def in ``source``."""
+    if not decl_name:
+        return True
+    decl_names = [name for name, _ in _extract_anchored_decls(source)]
+    return any(
+        d == decl_name or decl_name.endswith(f".{d}") or d.endswith(f".{decl_name}")
+        for d in decl_names
+    )
 
 
 async def _cold_audit(
@@ -43,13 +148,50 @@ async def _cold_audit(
     env: Any,
 ) -> AuditVerdict:
     session = await auditor.spawn()
-    verdict = await auditor.run(
+    verdict = await run_structured(
+        auditor,
         f"AUDIT LENS: {lens}\n\n{prompt}",
         session=session,
         env=env,
         output_schema=AuditVerdict,
     )
     return verdict.model_copy(update={"lens": lens})
+
+
+async def _verify_on_disk_file_anchors(
+    lean_file: str,
+    *,
+    workspace: FilesEnvMixin,
+    grade_engine: GradeEngine,
+    require_present: bool = False,
+    state_lock: asyncio.Lock | None = None,
+) -> set[str]:
+    """Verify any frozen anchors belonging to ``lean_file`` against the current file on disk."""
+    file_anchors = [
+        a for a in grade_engine.anchors.values() if a.lean_file == lean_file
+    ]
+    if not file_anchors:
+        return set()
+    try:
+        raw = (await workspace.read(lean_file)).decode("utf-8")
+    except EnvFileNotFound:
+        return set()
+    disk_decls = dict(_extract_anchored_decls(raw))
+    verified: set[str] = set()
+    async with AsyncExitStack() as stack:
+        if state_lock is not None:
+            await stack.enter_async_context(state_lock)
+        for anchor in file_anchors:
+            if anchor.decl_name in disk_decls:
+                grade_engine.verify_anchor(
+                    anchor.decl_name, disk_decls[anchor.decl_name]
+                )
+                verified.add(anchor.decl_name)
+            elif require_present and not anchor.signature.startswith("file "):
+                raise AnchorMismatchError(
+                    f"frozen declaration {anchor.decl_name!r} missing from {lean_file!r}"
+                )
+    return verified
 
 
 async def _prove_node_with_fence(
@@ -62,91 +204,187 @@ async def _prove_node_with_fence(
     plan_store: PlanStore,
     grade_engine: GradeEngine,
     file_locks: dict[str, asyncio.Lock],
-    max_attempts: int = 3,
+    prover_sem: asyncio.Semaphore | None = None,
+    state_lock: asyncio.Lock | None = None,
+    max_attempts: int = 6,
     target_decl: str | None = None,
+    require_disk_anchors: bool = False,
 ) -> bool:
     """Compile-fix a single READY node with per-file write fencing and Seele verification."""
     lock = file_locks.setdefault(node.lean_file, asyncio.Lock())
     async with lock:
-        plan_store.mark_in_progress(node.id)
-        search_res = await seele.search(f"{node.lean_decl} {node.statement}", top_k=8)
-        plan_hits = plan_store.search(node.statement, limit=5)
-
+        async with AsyncExitStack() as init_stack:
+            if state_lock is not None:
+                await init_stack.enter_async_context(state_lock)
+            plan_store.mark_in_progress(node.id)
         last_diagnostics: list[str] = []
-        for attempt in range(1, max(1, max_attempts) + 1):
-            session = await prover.spawn()
-            prompt = (
-                f"FILE: {node.lean_file}\n"
-                f"STATEMENT_ID: {node.id}\n"
-                f"DECL: {node.lean_decl}\n"
-                f"STATEMENT: {node.statement}\n"
-                f"DEPS: {node.deps}\n"
-                f"AXIOM_POLICY: strict (0 sorry, standard axioms only)\n"
-                f"PLAN_GRAPH_CONTEXT: {plan_hits}\n"
-                f"SEELE_SEARCH_HITS: {[h.model_dump() for h in search_res.hits]}\n"
-            )
-            if last_diagnostics:
-                prompt += "\nPREVIOUS SEELE DIAGNOSTICS:\n" + "\n".join(
-                    f"- {d}" for d in last_diagnostics
-                )
 
-            report = await prover.run(
-                prompt,
-                session=session,
-                env=workspace,
-                output_schema=CompileFixReport,
-            )
-
-            # Enforce theorem-face anchor lock if this node is a frozen target.
+        # Fast-path: verify pre-existing 0-sorry files BEFORE acquiring an LLM prover slot
+        # so already-proved leaf files never block behind multi-hour prover turns.
+        if node.lean_file:
+            try:
+                existing_raw = (await workspace.read(node.lean_file)).decode("utf-8")
+            except EnvFileNotFound:
+                existing_raw = None
             if (
-                target_decl
-                and node.lean_decl == target_decl
-                and report.signature.strip()
+                existing_raw is not None
+                and not _SORRY_TOKEN_RE.search(_strip_lean_comments(existing_raw))
+                and _decl_exists_in_source(existing_raw, node.lean_decl)
             ):
-                grade_engine.verify_anchor(target_decl, report.signature)
+                await _verify_on_disk_file_anchors(
+                    node.lean_file,
+                    workspace=workspace,
+                    grade_engine=grade_engine,
+                    require_present=require_disk_anchors,
+                    state_lock=state_lock,
+                )
+                pre_build = await seele.build(node.lean_file)
+                async with AsyncExitStack() as pre_stack:
+                    if state_lock is not None:
+                        await pre_stack.enter_async_context(state_lock)
+                    pre_ev = grade_engine.verify_seele_evidence(
+                        pre_build,
+                        summary=f"preexisting node={node.id} file={node.lean_file}",
+                    )
+                    if pre_ev.passed:
+                        proof_hash = hashlib.sha256(
+                            f"{node.id}:{pre_ev.digest}".encode()
+                        ).hexdigest()
+                        plan_store.mark_proved(node.id, proof_hash=proof_hash)
+                        await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
+                        return True
+                last_diagnostics = [
+                    f"{m.severity} {m.file}:{m.line}:{m.column}: {m.text}"
+                    for m in pre_build.all_messages
+                ] or ([pre_build.error] if pre_build.error else ["seele build failed"])
 
-            build_res = await seele.build(node.lean_file)
-            ev = grade_engine.verify_seele_evidence(
-                build_res,
-                summary=f"node={node.id} attempt={attempt} file={node.lean_file}",
+        async with AsyncExitStack() as sem_stack:
+            if prover_sem is not None:
+                await sem_stack.enter_async_context(prover_sem)
+
+            search_res = await seele.search(
+                f"{node.lean_decl} {node.statement}", top_k=8
             )
-            if ev.passed:
-                proof_hash = hashlib.sha256(
-                    f"{node.id}:{ev.digest}".encode()
-                ).hexdigest()
-                plan_store.mark_proved(node.id, proof_hash=proof_hash)
-                return True
+            async with AsyncExitStack() as read_stack:
+                if state_lock is not None:
+                    await read_stack.enter_async_context(state_lock)
+                plan_hits = plan_store.search(node.statement, limit=5)
+                file_anchors = [
+                    a.signature
+                    for a in grade_engine.anchors.values()
+                    if a.lean_file == node.lean_file
+                ]
+            seele_env_str = seele.shell_env_assignment()
+            guard_notice = seele.anti_copy_prompt_notice()
 
-            last_diagnostics = [
-                f"{m.severity} {m.file}:{m.line}:{m.column}: {m.text}"
-                for m in build_res.all_messages
-            ] or ([build_res.error] if build_res.error else ["seele build failed"])
-
-            # Consult read-only explorer scout when stuck before final retry.
-            if explorer is not None and attempt == max_attempts - 1:
-                exp_session = await explorer.spawn()
-                exp_report = await explorer.run(
-                    f"TOPIC: unblock Lean 4 proof for {node.lean_decl}\n"
+            for attempt in range(1, max(1, max_attempts) + 1):
+                session = await prover.spawn()
+                prompt = (
+                    f"FILE: {node.lean_file}\n"
+                    f"STATEMENT_ID: {node.id}\n"
+                    f"DECL: {node.lean_decl}\n"
                     f"STATEMENT: {node.statement}\n"
-                    f"DIAGNOSTICS: {last_diagnostics}",
-                    session=exp_session,
-                    env=workspace,
-                    output_schema=ExploreReport,
+                    f"DEPS: {node.deps}\n"
+                    f"SEELE_ENV: {seele_env_str}\n"
+                    f"{guard_notice}"
+                    f"AXIOM_POLICY: strict (0 sorry across {node.lean_file}, standard axioms only)\n"
+                    f"PLAN_GRAPH_CONTEXT: {plan_hits}\n"
+                    f"SEELE_SEARCH_HITS: {[h.model_dump() for h in search_res.hits]}\n"
                 )
-                plan_store.add_note(
-                    topic=f"explore:{node.id}",
-                    content=exp_report.answer,
-                    kind="belief",
-                    evidence="; ".join(exp_report.evidence),
-                    node_ids=[node.id],
+                if len(file_anchors) > 1:
+                    prompt += (
+                        "ALL_FROZEN_DECLS_IN_FILE:\n"
+                        + "\n".join(f"- {sig}" for sig in file_anchors)
+                        + "\n"
+                    )
+                if last_diagnostics:
+                    prompt += "\nPREVIOUS SEELE DIAGNOSTICS:\n" + "\n".join(
+                        f"- {d}" for d in last_diagnostics
+                    )
+
+                report = await run_structured(
+                    prover,
+                    prompt,
+                    session=session,
+                    env=workspace,
+                    output_schema=CompileFixReport,
                 )
 
-        plan_store.mark_failed(
-            node.id,
-            reason=f"failed after {max_attempts} compile-fix attempts",
-            diagnostics=last_diagnostics,
-        )
-        return False
+                # Enforce theorem-face anchor lock on on-disk source (and report fallback when file is virtual).
+                verified_on_disk = await _verify_on_disk_file_anchors(
+                    node.lean_file,
+                    workspace=workspace,
+                    grade_engine=grade_engine,
+                    require_present=require_disk_anchors,
+                    state_lock=state_lock,
+                )
+                if (
+                    target_decl
+                    and node.lean_decl == target_decl
+                    and target_decl not in verified_on_disk
+                    and report.signature.strip()
+                    and target_decl in grade_engine.anchors
+                ):
+                    async with AsyncExitStack() as anchor_stack:
+                        if state_lock is not None:
+                            await anchor_stack.enter_async_context(state_lock)
+                        grade_engine.verify_anchor(target_decl, report.signature)
+
+                build_res = await seele.build(node.lean_file)
+                async with AsyncExitStack() as ev_stack:
+                    if state_lock is not None:
+                        await ev_stack.enter_async_context(state_lock)
+                    ev = grade_engine.verify_seele_evidence(
+                        build_res,
+                        summary=f"node={node.id} attempt={attempt} file={node.lean_file}",
+                    )
+                    if ev.passed:
+                        proof_hash = hashlib.sha256(
+                            f"{node.id}:{ev.digest}".encode()
+                        ).hexdigest()
+                        plan_store.mark_proved(node.id, proof_hash=proof_hash)
+                        await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
+                        return True
+
+                last_diagnostics = [
+                    f"{m.severity} {m.file}:{m.line}:{m.column}: {m.text}"
+                    for m in build_res.all_messages
+                ] or ([build_res.error] if build_res.error else ["seele build failed"])
+
+                # Consult read-only explorer scout when stuck before final retry.
+                if explorer is not None and attempt == max_attempts - 1:
+                    exp_session = await explorer.spawn()
+                    exp_report = await run_structured(
+                        explorer,
+                        f"TOPIC: unblock Lean 4 proof for {node.lean_decl}\n"
+                        f"SEELE_ENV: {seele_env_str}\n"
+                        f"{guard_notice}"
+                        f"STATEMENT: {node.statement}\n"
+                        f"DIAGNOSTICS: {last_diagnostics}",
+                        session=exp_session,
+                        env=workspace,
+                        output_schema=ExploreReport,
+                    )
+                    async with AsyncExitStack() as note_stack:
+                        if state_lock is not None:
+                            await note_stack.enter_async_context(state_lock)
+                        plan_store.add_note(
+                            topic=f"explore:{node.id}",
+                            content=exp_report.answer,
+                            kind="belief",
+                            evidence="; ".join(exp_report.evidence),
+                            node_ids=[node.id],
+                        )
+
+            async with AsyncExitStack() as fail_stack:
+                if state_lock is not None:
+                    await fail_stack.enter_async_context(state_lock)
+                plan_store.mark_failed(
+                    node.id,
+                    reason=f"failed after {max_attempts} compile-fix attempts",
+                    diagnostics=last_diagnostics,
+                )
+            return False
 
 
 async def _drive_ready_dag(
@@ -158,40 +396,109 @@ async def _drive_ready_dag(
     seele: SeeleClient,
     plan_store: PlanStore,
     grade_engine: GradeEngine,
-    max_parallel_nodes: int = 3,
-    max_compile_attempts: int = 3,
+    max_parallel_nodes: int = 8,
+    max_compile_attempts: int = 6,
     max_rounds: int = 12,
     route_id: str | None = None,
     target_decl: str | None = None,
+    require_disk_anchors: bool = False,
 ) -> bool:
-    """Dispatch READY plan nodes in parallel with per-file write fencing until cone closure."""
+    """Dispatch READY plan nodes dynamically without wave barriers until cone closure."""
     file_locks: dict[str, asyncio.Lock] = {}
-    sem = asyncio.Semaphore(max(1, max_parallel_nodes))
-
-    async def _bounded_prove(node: PlanNode) -> bool:
-        async with sem:
-            return await _prove_node_with_fence(
-                node,
-                prover=prover,
-                explorer=explorer,
-                workspace=workspace,
-                seele=seele,
-                plan_store=plan_store,
-                grade_engine=grade_engine,
-                file_locks=file_locks,
-                max_attempts=max_compile_attempts,
-                target_decl=target_decl,
-            )
+    state_lock = asyncio.Lock()
+    prover_sem = asyncio.Semaphore(max(1, max_parallel_nodes))
 
     for _ in range(max(1, max_rounds)):
         if plan_store.is_cone_proved(target_id):
+            if not any(
+                e.kind == "seele_build" and e.passed for e in grade_engine.evidence
+            ):
+                target_node = plan_store.get_node(target_id)
+                if target_node.lean_file:
+                    await _verify_on_disk_file_anchors(
+                        target_node.lean_file,
+                        workspace=workspace,
+                        grade_engine=grade_engine,
+                        state_lock=state_lock,
+                    )
+                    build_res = await seele.build(target_node.lean_file)
+                    ev = grade_engine.verify_seele_evidence(
+                        build_res,
+                        summary=f"resumed cone target={target_id} file={target_node.lean_file}",
+                    )
+                    if not ev.passed:
+                        return False
             return True
-        ready = plan_store.ready_nodes(route_id=route_id)
-        if not ready:
+
+        dispatched_in_pass: set[str] = set()
+        in_flight: dict[asyncio.Task[bool], str] = {}
+        any_proved_in_pass = False
+
+        async def _enqueue_ready(
+            dispatched: set[str] = dispatched_in_pass,
+            running: dict[asyncio.Task[bool], str] = in_flight,
+        ) -> None:
+            async with state_lock:
+                candidates = [
+                    n
+                    for n in plan_store.ready_nodes(route_id=route_id)
+                    if n.id not in dispatched
+                ]
+                for cand in candidates:
+                    dispatched.add(cand.id)
+                    plan_store.mark_in_progress(cand.id)
+                    task = asyncio.create_task(
+                        _prove_node_with_fence(
+                            cand,
+                            prover=prover,
+                            explorer=explorer,
+                            workspace=workspace,
+                            seele=seele,
+                            plan_store=plan_store,
+                            grade_engine=grade_engine,
+                            file_locks=file_locks,
+                            prover_sem=prover_sem,
+                            state_lock=state_lock,
+                            max_attempts=max_compile_attempts,
+                            target_decl=target_decl,
+                            require_disk_anchors=require_disk_anchors,
+                        )
+                    )
+                    running[task] = cand.id
+
+        await _enqueue_ready()
+        if not in_flight:
             break
-        results = await asyncio.gather(*(_bounded_prove(n) for n in ready))
-        await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
-        if not any(results):
+
+        try:
+            while in_flight:
+                done, _ = await asyncio.wait(
+                    in_flight.keys(), return_when=asyncio.FIRST_COMPLETED
+                )
+                for finished in done:
+                    in_flight.pop(finished, None)
+                    if finished.result():
+                        any_proved_in_pass = True
+                if plan_store.is_cone_proved(target_id):
+                    for pending in list(in_flight.keys()):
+                        pending.cancel()
+                    if in_flight:
+                        await asyncio.gather(*in_flight.keys(), return_exceptions=True)
+                    in_flight.clear()
+                    break
+                await _enqueue_ready()
+        except BaseException:
+            for pending in list(in_flight.keys()):
+                pending.cancel()
+            if in_flight:
+                await asyncio.gather(*in_flight.keys(), return_exceptions=True)
+            raise
+
+        async with state_lock:
+            await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
+        if plan_store.is_cone_proved(target_id):
+            return True
+        if not any_proved_in_pass:
             break
 
     return plan_store.is_cone_proved(target_id)
@@ -256,9 +563,10 @@ async def run_auto_research(
     seele: SeeleClient,
     ctx: FlowContext,
     angles: tuple[str, ...] = DEFAULT_HEAVY_ANGLES,
-    max_parallel_routes: int = 2,
-    max_parallel_nodes: int = 3,
-    max_compile_attempts: int = 3,
+    target_files: tuple[str, ...] = (),
+    max_parallel_routes: int = 3,
+    max_parallel_nodes: int = 8,
+    max_compile_attempts: int = 6,
 ) -> dict[str, Any]:
     """MerLean Heavy auto-research: Phase A target freeze + Phase B multi-route portfolio racing to GOLD."""
     state = ctx.state
@@ -266,16 +574,52 @@ async def run_auto_research(
         workspace, PLAN_STORE_PATH, project_id="merlean-heavy"
     )
     grade_engine = GradeEngine(strict_axioms=True)
+    seele_env_str = seele.shell_env_assignment()
+    guard_notice = seele.anti_copy_prompt_notice()
+
+    existing_target_decls: list[tuple[str, str, str]] = []
+    for file_path in target_files:
+        try:
+            raw = (await workspace.read(file_path)).decode("utf-8")
+        except EnvFileNotFound:
+            continue
+        for decl_name, sig in _extract_anchored_decls(raw):
+            grade_engine.freeze_anchor(
+                decl_name=decl_name,
+                lean_file=file_path,
+                signature=sig,
+            )
+            existing_target_decls.append((file_path, decl_name, sig))
 
     # Phase A: Faithful formalization & target freeze (resumable)
     if state is not None and "formalization" in state:
         spec = FormalizationSpec.model_validate(state["formalization"])
     else:
         planner_session = await planner.spawn()
-        spec = await planner.run(
-            f"PHASE A — FAITHFUL FORMALIZATION\n\nTASK:\n{task}\n\n"
+        planner_prompt = (
+            f"PHASE A — FAITHFUL FORMALIZATION\n"
+            f"SEELE_ENV: {seele_env_str}\n"
+            f"{guard_notice}\n"
+            f"TASK:\n{task}\n\n"
+        )
+        if existing_target_decls:
+            frozen_lines = "\n".join(
+                f"- [{fp}] {dn}: {sig}" for fp, dn, sig in existing_target_decls
+            )
+            planner_prompt += (
+                f"EXISTING_TARGET_FILES: {list(target_files)}\n"
+                f"FROZEN_STARTER_DECLARATIONS:\n{frozen_lines}\n\n"
+                "Do NOT modify frozen starter signatures or protected benchmark files. "
+                "Keep target_file pointing to the existing target file and decompose helper "
+                "lemmas so closing the DAG resolves all sorry obligations in EXISTING_TARGET_FILES.\n\n"
+            )
+        planner_prompt += (
             "Produce the exact Lean 4 target signature, any public conditions, "
-            "and the initial proof-plan DAG nodes.",
+            "and the initial proof-plan DAG nodes."
+        )
+        spec = await run_structured(
+            planner,
+            planner_prompt,
             session=planner_session,
             env=workspace,
             output_schema=FormalizationSpec,
@@ -283,12 +627,21 @@ async def run_auto_research(
         if state is not None:
             state["formalization"] = spec.model_dump()
 
-    grade_engine.freeze_anchor(
-        decl_name=spec.target_decl,
-        lean_file=spec.target_file,
-        signature=spec.target_signature,
-        conditions=spec.conditions,
-    )
+    for file_path in target_files:
+        await _verify_on_disk_file_anchors(
+            file_path,
+            workspace=workspace,
+            grade_engine=grade_engine,
+            require_present=True,
+        )
+
+    if not existing_target_decls or spec.target_file not in target_files:
+        grade_engine.freeze_anchor(
+            decl_name=spec.target_decl,
+            lean_file=spec.target_file,
+            signature=spec.target_signature,
+            conditions=spec.conditions,
+        )
 
     if spec.target_id not in plan_store.nodes:
         if spec.nodes:
@@ -314,18 +667,23 @@ async def run_auto_research(
             )
         await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
 
-    # Phase A cold-start faithfulness check
-    faith_verdict = await _cold_audit(
-        auditor,
-        lens="faithfulness",
-        prompt=(
-            f"TASK:\n{task}\n\n"
-            f"FROZEN TARGET: {spec.target_decl} in {spec.target_file}\n"
-            f"SIGNATURE: {spec.target_signature}\n"
-            f"CONDITIONS: {spec.conditions}"
-        ),
-        env=workspace,
-    )
+    # Phase A cold-start faithfulness check (resumable)
+    if state is not None and "faithfulness_audit" in state:
+        faith_verdict = AuditVerdict.model_validate(state["faithfulness_audit"])
+    else:
+        faith_verdict = await _cold_audit(
+            auditor,
+            lens="faithfulness",
+            prompt=(
+                f"TASK:\n{task}\n\n"
+                f"FROZEN TARGET: {spec.target_decl} in {spec.target_file}\n"
+                f"SIGNATURE: {spec.target_signature}\n"
+                f"CONDITIONS: {spec.conditions}"
+            ),
+            env=workspace,
+        )
+        if state is not None:
+            state["faithfulness_audit"] = faith_verdict.model_dump()
     grade_engine.record_audit_evidence(
         kind="faithfulness_audit",
         passed=faith_verdict.passed,
@@ -339,7 +697,10 @@ async def run_auto_research(
     async def _scout_route(angle: str) -> RoutePitch:
         async with route_sem:
             session = await explorer.spawn()
-            return await explorer.run(
+            return await run_structured(
+                explorer,
+                f"SEELE_ENV: {seele_env_str}\n"
+                f"{guard_notice}"
                 f"TASK:\n{task}\nANGLE: {angle}\n"
                 f"FROZEN TARGET: {spec.target_signature}",
                 session=session,
@@ -373,7 +734,26 @@ async def run_auto_research(
         max_parallel_nodes=max_parallel_nodes,
         max_compile_attempts=max_compile_attempts,
         target_decl=spec.target_decl,
+        require_disk_anchors=bool(existing_target_decls),
     )
+
+    # Ensure every explicitly requested target_file builds cleanly with intact anchors.
+    if cone_proved and existing_target_decls:
+        for file_path in target_files:
+            await _verify_on_disk_file_anchors(
+                file_path,
+                workspace=workspace,
+                grade_engine=grade_engine,
+                require_present=True,
+            )
+            build_res = await seele.build(file_path)
+            ev = grade_engine.verify_seele_evidence(
+                build_res,
+                summary=f"heavy target_file={file_path}",
+            )
+            if not ev.passed:
+                cone_proved = False
+                break
 
     # Cold-start GOLD semantic audits
     audits_passed, audit_conditions = await _run_gold_audits(
@@ -427,8 +807,8 @@ async def run_formalize(
     workspace: ShellEnvMixin & FilesEnvMixin,
     seele: SeeleClient,
     ctx: FlowContext,
-    max_parallel_nodes: int = 3,
-    max_compile_attempts: int = 3,
+    max_parallel_nodes: int = 8,
+    max_compile_attempts: int = 6,
 ) -> dict[str, Any]:
     """Extract a supplied NL proof/paper into PlanStore and close the full dependency cone to GOLD."""
     state = ctx.state
@@ -441,8 +821,12 @@ async def run_formalize(
         spec = FormalizationSpec.model_validate(state["formalize_spec"])
     else:
         planner_session = await planner.spawn()
-        spec = await planner.run(
-            f"EXTRACT SUPPLIED PROOF INTO FORMAL PLAN DAG\n\nSOURCE:\n{task}\n\n"
+        spec = await run_structured(
+            planner,
+            f"EXTRACT SUPPLIED PROOF INTO FORMAL PLAN DAG\n"
+            f"SEELE_ENV: {seele.shell_env_assignment()}\n"
+            f"{seele.anti_copy_prompt_notice()}\n"
+            f"SOURCE:\n{task}\n\n"
             "List every lemma/definition node with explicit dependencies and exact Lean 4 target signature.",
             session=planner_session,
             env=workspace,
@@ -526,15 +910,6 @@ async def run_formalize(
     }
 
 
-def _extract_anchored_decls(source: str) -> list[tuple[str, str]]:
-    decls: list[tuple[str, str]] = []
-    for match in _DECL_RE.finditer(source):
-        name = match.group(1)
-        sig = f"theorem {name}{match.group(2)}".strip()
-        decls.append((name, sig))
-    return decls
-
-
 async def run_prove(
     task: str,
     *,
@@ -545,7 +920,8 @@ async def run_prove(
     seele: SeeleClient,
     ctx: FlowContext,
     target_files: tuple[str, ...],
-    max_compile_attempts: int = 3,
+    max_parallel_nodes: int = 8,
+    max_compile_attempts: int = 6,
 ) -> dict[str, Any]:
     """Fill sorry/admit in existing Lean 4 files while preserving anchored signatures."""
     state = ctx.state
@@ -587,16 +963,48 @@ async def run_prove(
         anchored_files.append(file_path)
 
     file_locks: dict[str, asyncio.Lock] = {}
-    all_proved = True
-    for file_path in anchored_files:
-        if file_path in completed:
-            for node in plan_store.nodes.values():
-                if node.lean_file == file_path:
-                    plan_store.mark_proved(node.id, proof_hash="resumed")
-            continue
+    state_lock = asyncio.Lock()
+    prover_sem = asyncio.Semaphore(max(1, max_parallel_nodes))
 
-        file_nodes = [n for n in plan_store.nodes.values() if n.lean_file == file_path]
+    async def _prove_one_file(file_path: str) -> bool:
+        if file_path in completed:
+            await _verify_on_disk_file_anchors(
+                file_path,
+                workspace=workspace,
+                grade_engine=grade_engine,
+                require_present=True,
+                state_lock=state_lock,
+            )
+            build_res = await seele.build(file_path)
+            async with state_lock:
+                ev = grade_engine.verify_seele_evidence(
+                    build_res, summary=f"resumed file={file_path}"
+                )
+                if ev.passed:
+                    for node in plan_store.nodes.values():
+                        if node.lean_file == file_path:
+                            plan_store.mark_proved(node.id, proof_hash="resumed")
+                    return True
+                completed.discard(file_path)
+
+        async with state_lock:
+            file_nodes = [
+                n for n in plan_store.nodes.values() if n.lean_file == file_path
+            ]
+        file_proved = True
+        file_module_clean = False
         for node in file_nodes:
+            if file_module_clean:
+                await _verify_on_disk_file_anchors(
+                    file_path,
+                    workspace=workspace,
+                    grade_engine=grade_engine,
+                    require_present=True,
+                    state_lock=state_lock,
+                )
+                async with state_lock:
+                    plan_store.mark_proved(node.id, proof_hash="module-verified")
+                continue
             ok = await _prove_node_with_fence(
                 node,
                 prover=prover,
@@ -606,15 +1014,25 @@ async def run_prove(
                 plan_store=plan_store,
                 grade_engine=grade_engine,
                 file_locks=file_locks,
+                prover_sem=prover_sem,
+                state_lock=state_lock,
                 max_attempts=max_compile_attempts,
                 target_decl=node.lean_decl,
+                require_disk_anchors=True,
             )
-            if not ok:
-                all_proved = False
-        if all_proved:
-            completed.add(file_path)
-            if state is not None:
-                state["proved_files"] = sorted(completed)
+            if ok:
+                file_module_clean = True
+            else:
+                file_proved = False
+        if file_proved:
+            async with state_lock:
+                completed.add(file_path)
+                if state is not None:
+                    state["proved_files"] = sorted(completed)
+        return file_proved
+
+    file_results = await asyncio.gather(*(_prove_one_file(fp) for fp in anchored_files))
+    all_proved = all(file_results)
 
     target_id = next(iter(plan_store.nodes)) if plan_store.nodes else "prove:empty"
     audits_passed, audit_conditions = await _run_gold_audits(
@@ -664,8 +1082,11 @@ async def run_translate(
         spec = FormalizationSpec.model_validate(state["translated_spec"])
     else:
         session = await planner.spawn()
-        spec = await planner.run(
-            f"STATEMENT-ONLY TRANSLATION (NO PROOF — USE `sorry` BODY)\n\n"
+        spec = await run_structured(
+            planner,
+            f"STATEMENT-ONLY TRANSLATION (NO PROOF — USE `sorry` BODY)\n"
+            f"SEELE_ENV: {seele.shell_env_assignment()}\n"
+            f"{seele.anti_copy_prompt_notice()}\n"
             f"TARGET FILE: {output_file}\n"
             f"SOURCE STATEMENT:\n{task}",
             session=session,
