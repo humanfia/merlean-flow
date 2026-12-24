@@ -24,6 +24,7 @@ from _workflows.schemas import (
     ExploreReport,
     FormalizationSpec,
     RoutePitch,
+    run_structured,
 )
 
 PLAN_STORE_PATH = ".merlean/plan_store.json"
@@ -127,6 +128,17 @@ def _extract_anchored_decls(source: str) -> list[tuple[str, str]]:
     return decls
 
 
+def _decl_exists_in_source(source: str, decl_name: str) -> bool:
+    """Return True if ``decl_name`` (short or qualified) matches a theorem/lemma/def in ``source``."""
+    if not decl_name:
+        return True
+    decl_names = [name for name, _ in _extract_anchored_decls(source)]
+    return any(
+        d == decl_name or decl_name.endswith(f".{d}") or d.endswith(f".{decl_name}")
+        for d in decl_names
+    )
+
+
 async def _cold_audit(
     auditor: Agent,
     *,
@@ -135,7 +147,8 @@ async def _cold_audit(
     env: Any,
 ) -> AuditVerdict:
     session = await auditor.spawn()
-    verdict = await auditor.run(
+    verdict = await run_structured(
+        auditor,
         f"AUDIT LENS: {lens}\n\n{prompt}",
         session=session,
         env=env,
@@ -192,6 +205,41 @@ async def _prove_node_with_fence(
     lock = file_locks.setdefault(node.lean_file, asyncio.Lock())
     async with lock:
         plan_store.mark_in_progress(node.id)
+        last_diagnostics: list[str] = []
+
+        if node.lean_file:
+            try:
+                existing_raw = (await workspace.read(node.lean_file)).decode("utf-8")
+            except EnvFileNotFound:
+                existing_raw = None
+            if (
+                existing_raw is not None
+                and not _SORRY_TOKEN_RE.search(_strip_lean_comments(existing_raw))
+                and _decl_exists_in_source(existing_raw, node.lean_decl)
+            ):
+                await _verify_on_disk_file_anchors(
+                    node.lean_file,
+                    workspace=workspace,
+                    grade_engine=grade_engine,
+                    require_present=require_disk_anchors,
+                )
+                pre_build = await seele.build(node.lean_file)
+                pre_ev = grade_engine.verify_seele_evidence(
+                    pre_build,
+                    summary=f"preexisting node={node.id} file={node.lean_file}",
+                )
+                if pre_ev.passed:
+                    proof_hash = hashlib.sha256(
+                        f"{node.id}:{pre_ev.digest}".encode()
+                    ).hexdigest()
+                    plan_store.mark_proved(node.id, proof_hash=proof_hash)
+                    await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
+                    return True
+                last_diagnostics = [
+                    f"{m.severity} {m.file}:{m.line}:{m.column}: {m.text}"
+                    for m in pre_build.all_messages
+                ] or ([pre_build.error] if pre_build.error else ["seele build failed"])
+
         search_res = await seele.search(f"{node.lean_decl} {node.statement}", top_k=8)
         plan_hits = plan_store.search(node.statement, limit=5)
         seele_env_str = seele.shell_env_assignment()
@@ -201,7 +249,6 @@ async def _prove_node_with_fence(
             if a.lean_file == node.lean_file
         ]
 
-        last_diagnostics: list[str] = []
         for attempt in range(1, max(1, max_attempts) + 1):
             session = await prover.spawn()
             prompt = (
@@ -226,7 +273,8 @@ async def _prove_node_with_fence(
                     f"- {d}" for d in last_diagnostics
                 )
 
-            report = await prover.run(
+            report = await run_structured(
+                prover,
                 prompt,
                 session=session,
                 env=workspace,
@@ -259,6 +307,7 @@ async def _prove_node_with_fence(
                     f"{node.id}:{ev.digest}".encode()
                 ).hexdigest()
                 plan_store.mark_proved(node.id, proof_hash=proof_hash)
+                await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
                 return True
 
             last_diagnostics = [
@@ -269,7 +318,8 @@ async def _prove_node_with_fence(
             # Consult read-only explorer scout when stuck before final retry.
             if explorer is not None and attempt == max_attempts - 1:
                 exp_session = await explorer.spawn()
-                exp_report = await explorer.run(
+                exp_report = await run_structured(
+                    explorer,
                     f"TOPIC: unblock Lean 4 proof for {node.lean_decl}\n"
                     f"SEELE_ENV: {seele_env_str}\n"
                     f"STATEMENT: {node.statement}\n"
@@ -472,7 +522,8 @@ async def run_auto_research(
             "Produce the exact Lean 4 target signature, any public conditions, "
             "and the initial proof-plan DAG nodes."
         )
-        spec = await planner.run(
+        spec = await run_structured(
+            planner,
             planner_prompt,
             session=planner_session,
             env=workspace,
@@ -521,18 +572,23 @@ async def run_auto_research(
             )
         await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
 
-    # Phase A cold-start faithfulness check
-    faith_verdict = await _cold_audit(
-        auditor,
-        lens="faithfulness",
-        prompt=(
-            f"TASK:\n{task}\n\n"
-            f"FROZEN TARGET: {spec.target_decl} in {spec.target_file}\n"
-            f"SIGNATURE: {spec.target_signature}\n"
-            f"CONDITIONS: {spec.conditions}"
-        ),
-        env=workspace,
-    )
+    # Phase A cold-start faithfulness check (resumable)
+    if state is not None and "faithfulness_audit" in state:
+        faith_verdict = AuditVerdict.model_validate(state["faithfulness_audit"])
+    else:
+        faith_verdict = await _cold_audit(
+            auditor,
+            lens="faithfulness",
+            prompt=(
+                f"TASK:\n{task}\n\n"
+                f"FROZEN TARGET: {spec.target_decl} in {spec.target_file}\n"
+                f"SIGNATURE: {spec.target_signature}\n"
+                f"CONDITIONS: {spec.conditions}"
+            ),
+            env=workspace,
+        )
+        if state is not None:
+            state["faithfulness_audit"] = faith_verdict.model_dump()
     grade_engine.record_audit_evidence(
         kind="faithfulness_audit",
         passed=faith_verdict.passed,
@@ -546,7 +602,8 @@ async def run_auto_research(
     async def _scout_route(angle: str) -> RoutePitch:
         async with route_sem:
             session = await explorer.spawn()
-            return await explorer.run(
+            return await run_structured(
+                explorer,
                 f"SEELE_ENV: {seele_env_str}\n"
                 f"TASK:\n{task}\nANGLE: {angle}\n"
                 f"FROZEN TARGET: {spec.target_signature}",
@@ -668,7 +725,8 @@ async def run_formalize(
         spec = FormalizationSpec.model_validate(state["formalize_spec"])
     else:
         planner_session = await planner.spawn()
-        spec = await planner.run(
+        spec = await run_structured(
+            planner,
             f"EXTRACT SUPPLIED PROOF INTO FORMAL PLAN DAG\n\nSOURCE:\n{task}\n\n"
             "List every lemma/definition node with explicit dependencies and exact Lean 4 target signature.",
             session=planner_session,
@@ -909,7 +967,8 @@ async def run_translate(
         spec = FormalizationSpec.model_validate(state["translated_spec"])
     else:
         session = await planner.spawn()
-        spec = await planner.run(
+        spec = await run_structured(
+            planner,
             f"STATEMENT-ONLY TRANSLATION (NO PROOF — USE `sorry` BODY)\n\n"
             f"TARGET FILE: {output_file}\n"
             f"SOURCE STATEMENT:\n{task}",

@@ -10,7 +10,12 @@ from hmz.flows import Agent, FilesEnvMixin, FlowContext, ShellEnvMixin
 from _core.plan_store import PlanStore
 from _core.research_grade import GradeEngine, GradeLevel, GradeRecord
 from _seele.runtime import SeeleClient
-from _workflows.schemas import AuditVerdict, CompileFixReport, RoutePitch
+from _workflows.schemas import (
+    AuditVerdict,
+    CompileFixReport,
+    RoutePitch,
+    run_structured,
+)
 
 DEFAULT_LITE_ANGLES: tuple[str, ...] = (
     "algebraic-identity",
@@ -30,7 +35,8 @@ async def _cold_audit(
     env: Any,
 ) -> AuditVerdict:
     session = await auditor.spawn()
-    return await auditor.run(
+    return await run_structured(
+        auditor,
         prompt,
         session=session,
         env=env,
@@ -76,7 +82,8 @@ async def run_lite(
                 f"ANGLE: {angle}\n"
                 "Pitch ONE concrete mathematical representation and skeleton."
             )
-            return await explorer.run(
+            return await run_structured(
+                explorer,
                 prompt,
                 session=session,
                 env=workspace,
@@ -189,7 +196,8 @@ async def run_lite(
             f"SEELE SEARCH HITS: {[h.model_dump() for h in search_res.hits]}\n"
             "Ensure zero sorry and standard Lean 4 axioms only."
         )
-        await prover.run(
+        await run_structured(
+            prover,
             cert_prompt,
             session=prover_session,
             env=workspace,

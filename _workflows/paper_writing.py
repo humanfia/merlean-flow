@@ -8,7 +8,7 @@ from hmz.flows import Agent, EnvFileNotFound, FilesEnvMixin, FlowContext, Permis
 
 from _core.plan_store import PlanStore
 from _core.research_grade import GradeEngine, GradeRecord
-from _workflows.schemas import PaperAuditReport, PaperDraft
+from _workflows.schemas import PaperAuditReport, PaperDraft, run_structured
 
 PLAN_STORE_PATH = ".merlean/plan_store.json"
 GRADE_RECORD_PATH = ".merlean/grade_record.json"
@@ -59,7 +59,8 @@ async def run_paper_writing(
             manuscript = ""
 
         session = await ro_writer.spawn()
-        report = await ro_writer.run(
+        report = await run_structured(
+            ro_writer,
             f"READ-ONLY PAPER AUDIT\n\n"
             f"INSTRUCTIONS:\n{task}\n\n"
             f"RECORDED GRADE: {recorded_grade}\n"
@@ -123,7 +124,8 @@ async def run_paper_writing(
     if prior_content:
         prompt += f"\nPRIOR MANUSCRIPT DRAFT:\n{prior_content}\n"
 
-    draft = await writer.run(
+    draft = await run_structured(
+        writer,
         prompt,
         session=session,
         env=workspace,

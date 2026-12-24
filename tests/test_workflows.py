@@ -669,3 +669,123 @@ async def test_heavy_with_target_files_freezes_existing_decls_and_handles_qualif
     assert res["workflow"] == "heavy"
     assert res["grade"] == "GOLD"
     assert res["cone_proved"] is True
+
+
+async def test_concatenated_duplicate_json_and_retry_recovery_for_structured_outputs() -> (
+    None
+):
+    from hmz.flows import OutputSchemaError
+    from hmz.runtime.flowing.harnessing import read_shape
+
+    from _workflows.schemas import (
+        AuditVerdict,
+        extract_structured_output,
+        recover_structured_from_error,
+    )
+
+    long_summary = (
+        "Cold-start faithfulness audit passed. All protected files match byte-for-byte, "
+        + ("verified clean module; " * 20)
+    )
+    single_obj = json.dumps(
+        {
+            "lens": "faithfulness",
+            "passed": True,
+            "objections": [],
+            "summary": long_summary,
+            "conditions_detected": ["No extra hypotheses added."],
+        }
+    )
+    concatenated = f"{single_obj}{single_obj}"
+
+    # Direct extractor parses concatenated `{...}{...}` and prose with Lean `{...}` braces.
+    direct = extract_structured_output(concatenated, AuditVerdict)
+    assert direct is not None
+    assert direct.lens == "faithfulness"
+    assert direct.passed is True
+    assert direct.conditions_detected == ["No extra hypotheses added."]
+
+    prose_with_lean_braces = (
+        'Checked `{P Q : C}` and seele `{"status": "ok"}` before concluding:\n'
+        f"```json\n{single_obj}\n```{single_obj}"
+    )
+    from_prose = extract_structured_output(prose_with_lean_braces, AuditVerdict)
+    assert from_prose is not None
+    assert from_prose.passed is True
+
+    # Exact hmz `read_shape` failure (>200 chars truncated in str(exc)) recovers from __cause__.
+    with pytest.raises(OutputSchemaError) as exc_info:
+        read_shape(concatenated, AuditVerdict)
+    recovered = recover_structured_from_error(exc_info.value, AuditVerdict)
+    assert recovered is not None
+    assert recovered.lens == "faithfulness"
+    assert recovered.passed is True
+    assert recovered.summary == long_summary
+
+    # Synthetic OutputSchemaError without __cause__ also recovers quoted JSON in str(exc).
+    short_concat = '{"lens": "faithfulness", "passed": true}{"lens": "faithfulness", "passed": true}'
+    synthetic_err = OutputSchemaError(
+        f"the answer is not a AuditVerdict: {json.dumps(short_concat)}"
+    )
+    recovered_synth = recover_structured_from_error(synthetic_err, AuditVerdict)
+    assert recovered_synth is not None
+    assert recovered_synth.passed is True
+
+    # End-to-end `heavy` flow: auditor emits concatenated `{...}{...}` and explorer needs 1 retry
+    # from non-JSON prose -> fenced JSON, while pre-existing clean helper skips redundant prover turn.
+    explorer_calls = 0
+
+    def _flaky_explorer(_prompt: str, **_kw: Any) -> str:
+        nonlocal explorer_calls
+        explorer_calls += 1
+        if explorer_calls == 1:
+            return "Let me think aloud without emitting JSON yet."
+        return f"```json\n{_route_pitch()}\n```"
+
+    prover_files_seen: list[str] = []
+
+    def _tracking_prover(prompt: str, **_kw: Any) -> str:
+        for line in prompt.splitlines():
+            if line.startswith("FILE: "):
+                prover_files_seen.append(line.removeprefix("FILE: ").strip())
+        return _compile_fix_reply(
+            file="MerLean/Main.lean",
+            decl="main_thm",
+            signature="theorem main_thm (n : Nat) : n + 0 = n",
+        )
+
+    auditor_calls = 0
+
+    def _concatenated_auditor(_prompt: str, **_kw: Any) -> str:
+        nonlocal auditor_calls
+        auditor_calls += 1
+        return concatenated
+
+    preexisting_helper = (
+        "import Mathlib\nlemma helper (n : Nat) : n + 0 = n := Nat.add_zero n\n"
+    )
+    res = await run_fake(
+        loaded("heavy"),
+        "Prove n + 0 = n",
+        agents={
+            "planner": FakeAgentDriver(reply=_formalization_spec()),
+            "prover": FakeAgentDriver(reply=_tracking_prover),
+            "explorer": FakeAgentDriver(reply=_flaky_explorer),
+            "auditor": FakeAgentDriver(reply=_concatenated_auditor),
+        },
+        local=FakeEnvDriver(
+            files={"MerLean/Helper.lean": preexisting_helper},
+            run=make_seele_handler(),
+        ),
+        params={"angles": "algebraic-identity"},
+    )
+    assert res["workflow"] == "heavy"
+    assert res["grade"] == "GOLD"
+    assert res["cone_proved"] is True
+    assert res["audits_passed"] is True
+    # 1 Phase-A faithfulness + 4 GOLD audits = 5 auditor turns (0 extra retry turns needed!)
+    assert auditor_calls == 5
+    # Explorer failed turn 1 with non-JSON prose and recovered on turn 2 retry
+    assert explorer_calls == 2
+    # Pre-existing clean MerLean/Helper.lean verified via Seele without invoking prover; only Main.lean invoked prover
+    assert prover_files_seen == ["MerLean/Main.lean"]
