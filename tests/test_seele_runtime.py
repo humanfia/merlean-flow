@@ -468,3 +468,163 @@ async def test_lake_project_build_scopes_helper_module_while_submission_still_ha
     helper_res = await client.build("Submission/Helpers.lean")
     assert helper_res.status == "ok"
     assert helper_res.is_clean_kernel_proof is True
+
+
+async def test_seele_search_exclude_same_problem_and_sources_preserves_mathlib() -> (
+    None
+):
+    raw_hits = [
+        {
+            "query": "derived_direct_summand regular ring",
+            "verdict": "candidates",
+            "hits": [
+                {
+                    "name": "Submission.derived_direct_summand",
+                    "module": "DirectSummand.Submission",
+                    "statement": "theorem derived_direct_summand : True",
+                    "source": "library",
+                    "dataset": "open_problems",
+                    "score": 0.99,
+                },
+                {
+                    "name": "direct_summand_conjecture",
+                    "module": "Bench.Direct_Summand",
+                    "statement": "theorem direct_summand_conjecture : True",
+                    "source": "external-bench",
+                    "dataset": "external-bench",
+                    "score": 0.97,
+                },
+                {
+                    "name": "IsRegularRing.direct_summand_helper",
+                    "module": "Mathlib.RingTheory.Regular.IsRegularRing",
+                    "statement": "lemma IsRegularRing.direct_summand_helper : True",
+                    "source": "mathlib",
+                    "dataset": "mathlib",
+                    "score": 0.91,
+                },
+                {
+                    "name": "Submission.local_aux",
+                    "module": "Submission.Local",
+                    "statement": "lemma local_aux : True",
+                    "source": "build",
+                    "dataset": "build",
+                    "metadata": {"account": "my-ds-run"},
+                    "score": 0.88,
+                },
+            ],
+        }
+    ]
+    env = _StubShellEnv(lambda _argv: ExecResult(0, json.dumps(raw_hits), ""))
+    client = SeeleClient(
+        env,
+        endpoint="tcp://127.0.0.1:29500",
+        account="my-ds-run",
+        exclude_sources=("external-bench",),
+        exclude_same_problem="direct_summand",
+    )
+    res = await client.search("derived_direct_summand regular ring", top_k=2)
+    assert res.error is None
+    # Over-fetched -k (min(max(2*4, 2+20), 100) == 22) so filtering still fills top_k=2
+    assert "-k" in env.commands[0]
+    k_idx = env.commands[0].index("-k")
+    assert int(env.commands[0][k_idx + 1]) == 22
+    # CamelCase DirectSummand + external-bench filtered; Mathlib + own-account build preserved!
+    assert [h.name for h in res.hits] == [
+        "IsRegularRing.direct_summand_helper",
+        "Submission.local_aux",
+    ]
+    assert "direct_summand" in client.anti_copy_prompt_notice()
+
+
+async def test_unimported_lake_helper_module_builds_via_isolated_stage() -> None:
+    files: dict[str, bytes] = {
+        "lakefile.toml": (
+            b'name = "direct_summand"\n'
+            b'defaultTargets = ["Challenge", "Solution", "Submission"]\n\n'
+            b'[[lean_lib]]\nname = "ChallengeDeps"\n\n'
+            b'[[lean_lib]]\nname = "Submission"\n\n'
+            b'[[lean_lib]]\nname = "Challenge"\n\n'
+            b'[[lean_lib]]\nname = "Solution"\n'
+        ),
+        "lean-toolchain": b"leanprover/lean4:v4.28.0\n",
+        "lake-manifest.json": b'{"version": "1.1.0", "packages": []}\n',
+        "ChallengeDeps.lean": b"import Mathlib\ndef cleanDep : Nat := 1\n",
+        "Challenge.lean": b"import ChallengeDeps\ntheorem ch : True := by sorry\n",
+        "Solution.lean": b"import Submission\n",
+        # Starter Submission.lean does NOT import Submission.ProperCohomology yet!
+        "Submission.lean": (
+            b"import ChallengeDeps\nimport Submission.Helpers\n"
+            b"theorem direct_summand : True := by sorry\n"
+        ),
+        "Submission/Helpers.lean": b"import ChallengeDeps\nlemma helper_ok : True := trivial\n",
+        "Submission/ProperCohomology.lean": (
+            b"import ChallengeDeps\nimport Submission.Helpers\n"
+            b"lemma proper_cohomology_ok : True := helper_ok\n"
+        ),
+    }
+    staged_snapshots: list[dict[str, str]] = []
+
+    class _StagingLakeEnv(_StubShellEnv):
+        async def read(self, path: str) -> bytes:
+            if path in files:
+                return files[path]
+            raise EnvFileNotFound(path)
+
+        async def write(self, path: str, data: bytes) -> None:
+            files[path] = data
+
+    def _handler(argv: list[str]) -> ExecResult:
+        if "rm" in argv and "-rf" in argv:
+            stage_dir = argv[-1].rstrip("/")
+            for k in [
+                k for k in files if k == stage_dir or k.startswith(stage_dir + "/")
+            ]:
+                files.pop(k, None)
+            return ExecResult(0, "", "")
+        target = argv[-1]
+        assert target.startswith(".merlean/stage_"), (
+            f"expected isolated stage target for un-imported helper, got {target!r}"
+        )
+        staged_snapshots.append(
+            {
+                k.removeprefix(target + "/"): v.decode("utf-8")
+                for k, v in files.items()
+                if k.startswith(target + "/")
+            }
+        )
+        payload = {
+            "status": "ok",
+            "modules": [
+                {"name": "ChallengeDeps", "state": "cached", "messages": []},
+                {"name": "Submission.Helpers", "state": "cached", "messages": []},
+                {
+                    "name": "Submission.ProperCohomology",
+                    "state": "built",
+                    "messages": [],
+                },
+            ],
+            "files": [
+                {
+                    "file": f"{target}/Submission/ProperCohomology.lean",
+                    "status": "ok",
+                    "clean": True,
+                }
+            ],
+        }
+        return ExecResult(0, json.dumps(payload), "")
+
+    env = _StagingLakeEnv(_handler)
+    client = SeeleClient(env, endpoint="tcp://127.0.0.1:41999")
+    res = await client.build("Submission/ProperCohomology.lean")
+    assert res.status == "ok"
+    assert res.is_clean_kernel_proof is True
+    assert len(staged_snapshots) == 1
+    snap = staged_snapshots[0]
+    assert "Submission/ProperCohomology.lean" in snap
+    assert "Submission/Helpers.lean" in snap
+    assert "ChallengeDeps.lean" in snap
+    assert "Challenge.lean" not in snap
+    assert "Submission.lean" not in snap
+    assert 'roots = ["Submission.ProperCohomology"]' in snap["lakefile.toml"]
+    # Ephemeral stage directory was cleaned up after build
+    assert not any(k.startswith(".merlean/stage_") for k in files)

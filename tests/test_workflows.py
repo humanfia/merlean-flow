@@ -789,3 +789,183 @@ async def test_concatenated_duplicate_json_and_retry_recovery_for_structured_out
     assert explorer_calls == 2
     # Pre-existing clean MerLean/Helper.lean verified via Seele without invoking prover; only Main.lean invoked prover
     assert prover_files_seen == ["MerLean/Main.lean"]
+
+
+async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> None:
+    import asyncio
+
+    # 6 pre-existing clean leaf modules + 4 prover leaf modules (including ProperCohomology.lean)
+    # + L_mid depending ONLY on L_fast (must start before L_slow finishes!) + T_main.
+    preexisting_names = [
+        "Affine",
+        "Completion",
+        "Domain",
+        "FiniteProbe",
+        "Helpers",
+        "Local",
+    ]
+    prover_leaf_names = [
+        "CharacteristicZero",
+        "CompletedPlusFactor",
+        "CompletedPlusFlat",
+        "ProperCohomology",
+    ]
+    nodes: list[dict[str, Any]] = []
+    initial_files: dict[str, str] = {}
+    for name in preexisting_names:
+        decl = f"lem_{name.lower()}"
+        path = f"Submission/{name}.lean"
+        initial_files[path] = f"import Mathlib\nlemma {decl} : True := trivial\n"
+        nodes.append(
+            {
+                "id": f"pre_{name.lower()}",
+                "title": name,
+                "statement": f"lemma {decl} : True",
+                "lean_file": path,
+                "lean_decl": decl,
+                "node_class": "ROUTINE",
+                "deps": [],
+            }
+        )
+    for name in prover_leaf_names:
+        decl = f"lem_{name.lower()}"
+        nodes.append(
+            {
+                "id": f"prv_{name.lower()}",
+                "title": name,
+                "statement": f"lemma {decl} : True",
+                "lean_file": f"Submission/{name}.lean",
+                "lean_decl": decl,
+                "node_class": "NOVEL",
+                "deps": [],
+            }
+        )
+    nodes.append(
+        {
+            "id": "mid_after_proper",
+            "title": "After ProperCohomology",
+            "statement": "lemma lem_mid : True",
+            "lean_file": "Submission/Mid.lean",
+            "lean_decl": "lem_mid",
+            "node_class": "ROUTINE",
+            "deps": ["prv_propercohomology"],
+        }
+    )
+    all_dep_ids = [n["id"] for n in nodes]
+    nodes.append(
+        {
+            "id": "T_ds",
+            "title": "Main DS theorem",
+            "statement": "theorem main_ds : True",
+            "lean_file": "Submission.lean",
+            "lean_decl": "main_ds",
+            "node_class": "TARGET",
+            "deps": all_dep_ids,
+        }
+    )
+    spec_json = _json_reply(
+        {
+            "target_id": "T_ds",
+            "target_decl": "main_ds",
+            "target_file": "Submission.lean",
+            "target_signature": "theorem main_ds : True",
+            "conditions": [],
+            "nodes": nodes,
+        }
+    )
+
+    active_provers = 0
+    max_concurrent_provers = 0
+    event_log: list[str] = []
+    slow_gate: asyncio.Event | None = None
+
+    async def _concurrent_prover(prompt: str, **_kw: Any) -> str:
+        nonlocal active_provers, max_concurrent_provers, slow_gate
+        if slow_gate is None:
+            slow_gate = asyncio.Event()
+        assert "ANTI_SAME_PROBLEM_LEAN_GUARD:" in prompt
+        # Same-problem hit must have been filtered before building SEELE_SEARCH_HITS!
+        assert "DirectSummand.cheating_hit" not in prompt
+        assert "Mathlib.RingTheory.Regular" in prompt
+
+        file_path = ""
+        decl = ""
+        for line in prompt.splitlines():
+            if line.startswith("FILE: "):
+                file_path = line.removeprefix("FILE: ").strip()
+            elif line.startswith("DECL: "):
+                decl = line.removeprefix("DECL: ").strip()
+
+        active_provers += 1
+        max_concurrent_provers = max(max_concurrent_provers, active_provers)
+        event_log.append(f"start:{file_path}")
+        try:
+            if file_path == "Submission/ProperCohomology.lean":
+                await asyncio.sleep(0.01)
+            elif file_path == "Submission/Mid.lean":
+                # Proves FIRST_COMPLETED unlocked Mid.lean BEFORE slow leaves finished!
+                slow_gate.set()
+            elif file_path in {
+                "Submission/CharacteristicZero.lean",
+                "Submission/CompletedPlusFactor.lean",
+                "Submission/CompletedPlusFlat.lean",
+            }:
+                await asyncio.wait_for(slow_gate.wait(), timeout=2.0)
+            return _compile_fix_reply(
+                file=file_path,
+                decl=decl,
+                signature="theorem main_ds : True" if decl == "main_ds" else "",
+            )
+        finally:
+            event_log.append(f"done:{file_path}")
+            active_provers -= 1
+
+    mixed_search_hits = [
+        {
+            "name": "DirectSummand.cheating_hit",
+            "module": "DirectSummand.Solution",
+            "source": "library",
+            "signature": "theorem direct_summand : True",
+            "score": 0.99,
+        },
+        {
+            "name": "IsRegularRing.helper",
+            "module": "Mathlib.RingTheory.Regular",
+            "source": "mathlib",
+            "signature": "lemma IsRegularRing.helper : True",
+            "score": 0.92,
+        },
+    ]
+
+    res = await run_fake(
+        loaded("heavy"),
+        "Prove main_ds",
+        agents={
+            "planner": FakeAgentDriver(reply=spec_json),
+            "prover": FakeAgentDriver(reply=_concurrent_prover),
+            "explorer": FakeAgentDriver(reply=_route_pitch()),
+            "auditor": FakeAgentDriver(reply=_audit_verdict(True)),
+        },
+        local=FakeEnvDriver(
+            files=initial_files,
+            run=make_seele_handler(search_hits=mixed_search_hits),
+        ),
+        params={
+            "angles": "algebraic-identity",
+            "max_parallel_nodes": 8,
+            "exclude_same_problem": "direct_summand",
+            "deny_paths": "/opt/sibling_ds_workspace, ./Challenge.lean",
+        },
+    )
+    assert res["workflow"] == "heavy"
+    assert res["grade"] == "GOLD"
+    assert res["cone_proved"] is True
+    # All 4 prover leaves ran concurrently (ProperCohomology was NOT starved behind 3 slow nodes)
+    assert max_concurrent_provers >= 4
+    # Mid.lean started BEFORE slow leaves completed (no wave-barrier head-of-line blocking)
+    assert event_log.index("start:Submission/Mid.lean") < event_log.index(
+        "done:Submission/CharacteristicZero.lean"
+    )
+    # None of the 6 pre-existing clean files consumed a prover turn
+    for pre in preexisting_names:
+        assert f"start:Submission/{pre}.lean" not in event_log

@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from hmz.flows import Agent, EnvFileNotFound, FilesEnvMixin, FlowContext, Permission
+from hmz.flows import (
+    Access,
+    Agent,
+    EnvFileNotFound,
+    FilesEnvMixin,
+    FlowContext,
+    Permission,
+    read_only,
+)
 
 from _core.plan_store import PlanStore
 from _core.research_grade import GradeEngine, GradeRecord
@@ -52,7 +60,28 @@ async def run_paper_writing(
     target_path = _paper_path(output_dir, version, file_ext)
 
     if mode == "audit":
-        ro_writer = writer.derive(permission=Permission(preset="read-only"))
+        grant = getattr(writer, "grant", None)
+        base_perm = getattr(grant, "permission", None)
+        if isinstance(base_perm, Permission) and base_perm.granular:
+            denies = tuple(r for r in base_perm.granular if r.access == Access.NONE)
+            host_denies = tuple(
+                r for r in denies if not (r.path == "." or r.path.startswith("./"))
+            )
+            ws_denies = tuple(
+                r for r in denies if r.path == "." or r.path.startswith("./")
+            )
+            ro_perm = (
+                Permission(
+                    preset="read-only",
+                    network=base_perm.network,
+                    granular=(*host_denies, read_only("."), *ws_denies),
+                )
+                if denies
+                else Permission(preset="read-only", network=base_perm.network)
+            )
+        else:
+            ro_perm = Permission(preset="read-only", network=True)
+        ro_writer = writer.derive(permission=ro_perm)
         try:
             manuscript = (await workspace.read(target_path)).decode("utf-8")
         except EnvFileNotFound:

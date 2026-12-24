@@ -20,9 +20,12 @@ Six public entries declared in ``hmz.toml``:
 from __future__ import annotations
 
 import json
-from typing import Any, Literal
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Literal, Self
 
 from hmz.flows import (
+    Access,
     Agent,
     AgentCollection,
     ComputeEnvMixin,
@@ -36,9 +39,13 @@ from hmz.flows import (
     ImageEnvMixin,
     LocalEnv,
     Permission,
+    Rule,
     ScratchDirEnvMixin,
     ShellEnvMixin,
+    allow,
+    deny,
     flow,
+    read_only,
 )
 from pydantic import Field, field_validator
 
@@ -90,42 +97,161 @@ class PaperEnvs(EnvCollection):
 
 
 # ---------------------------------------------------------------------------
-# Role Agents (strict permission & skill boundaries)
+# Role Agents (strict permission & skill boundaries; online/WebSearch ON)
 # ---------------------------------------------------------------------------
 
 
-class Planner(Agent):
+def _normalize_deny_rule_path(raw: str) -> str:
+    """Normalize ``raw`` into a valid ``hmz.flows.Rule`` path (``/abs``, ``~/...``, or ``./...``)."""
+    text = raw.strip()
+    if not text:
+        return ""
+    parts = text.split("/")
+    if ".." in parts:
+        return str(Path(text).expanduser().resolve())
+    if text in ("/", "~", ".") or text.startswith(("/", "~/", "./")):
+        return text
+    return f"./{text}"
+
+
+def permission_with_deny_paths(
+    *,
+    preset: str = "workspace-write",
+    deny_paths: Sequence[str] = (),
+    network: bool = True,
+) -> Permission:
+    """Build a ``Permission`` keeping ``network=True`` (`WebSearch` ON) while hiding ``deny_paths``."""
+    clean_denies = tuple(
+        dict.fromkeys(
+            norm
+            for p in deny_paths
+            if isinstance(p, str) and (norm := _normalize_deny_rule_path(p))
+        )
+    )
+    if not clean_denies:
+        return Permission(preset=preset, network=network)
+    host_denies = tuple(
+        deny(p) for p in clean_denies if not (p == "." or p.startswith("./"))
+    )
+    workspace_denies = tuple(
+        deny(p) for p in clean_denies if p == "." or p.startswith("./")
+    )
+    work_anchor = (read_only("."),) if preset == "read-only" else (allow("."),)
+    return Permission(
+        preset=preset,
+        network=network,
+        granular=(*host_denies, *work_anchor, *workspace_denies),
+    )
+
+
+def extract_deny_paths(permission: Permission | None) -> tuple[str, ...]:
+    """Return all ``deny(...)`` paths declared in ``permission.granular``."""
+    if permission is None:
+        return ()
+    return tuple(
+        dict.fromkeys(
+            rule.path
+            for rule in permission.granular
+            if isinstance(rule, Rule) and rule.access == Access.NONE and rule.path
+        )
+    )
+
+
+def narrow_agent_deny_paths[TAgent: Agent](
+    agent: TAgent,
+    deny_paths: Sequence[str] = (),
+) -> TAgent:
+    """Narrow ``agent`` to hide ``deny_paths`` while preserving its preset and ``network=True``."""
+    grant = getattr(agent, "grant", None)
+    base_perm = getattr(grant, "permission", None)
+    if not isinstance(base_perm, Permission):
+        base_perm = getattr(
+            agent,
+            "_permission",
+            Permission(preset="workspace-write", network=True),
+        )
+    inherited = extract_deny_paths(base_perm)
+    merged_denies = tuple(
+        dict.fromkeys(
+            norm
+            for p in (*inherited, *deny_paths)
+            if isinstance(p, str) and (norm := _normalize_deny_rule_path(p))
+        )
+    )
+    if not merged_denies or merged_denies == inherited:
+        return agent
+    narrowed = permission_with_deny_paths(
+        preset=base_perm.preset,
+        deny_paths=merged_denies,
+        network=base_perm.network,
+    )
+    return agent.derive(permission=narrowed)
+
+
+class _DenyPathsAgentMixin:
+    """Role helpers exposing ``deny_paths`` and ``with_deny_paths`` without extra role fields."""
+
+    _permission: Permission
+
+    @property
+    def deny_paths(self) -> tuple[str, ...]:
+        grant = getattr(self, "grant", None)
+        perm = getattr(grant, "permission", None)
+        return extract_deny_paths(
+            perm if isinstance(perm, Permission) else getattr(self, "_permission", None)
+        )
+
+    @classmethod
+    def permission_for(cls, *, deny_paths: Sequence[str] = ()) -> Permission:
+        base = getattr(
+            cls,
+            "_permission",
+            Permission(preset="workspace-write", network=True),
+        )
+        return permission_with_deny_paths(
+            preset=base.preset or "workspace-write",
+            deny_paths=(*extract_deny_paths(base), *deny_paths),
+            network=bool(base.network),
+        )
+
+    @classmethod
+    def with_deny_paths(cls, *deny_paths: str) -> type[Self]:
+        perm = cls.permission_for(deny_paths=deny_paths)
+        return type(cls.__name__, (cls,), {"_permission": perm})
+
+
+class Planner(_DenyPathsAgentMixin, Agent):
     """Plans proof DAGs and drafts natural-language proofs; never records GOLD."""
 
-    _permission = Permission(preset="workspace-write")
+    _permission = Permission(preset="workspace-write", network=True)
     _skills = ("nl-prover", "route-scout")
 
 
-class Prover(Agent):
+class Prover(_DenyPathsAgentMixin, Agent):
     """Runs compile-fix on assigned Lean 4 files backed by Seele build/search."""
 
-    _permission = Permission(preset="workspace-write")
+    _permission = Permission(preset="workspace-write", network=True)
     _skills = ("compile-fix",)
 
 
-class Explorer(Agent):
+class Explorer(_DenyPathsAgentMixin, Agent):
     """Read-only research scout for literature, Mathlib search, and route pitching."""
 
-    _permission = Permission(preset="read-only")
+    _permission = Permission(preset="read-only", network=True)
     _skills = ("explore", "route-scout")
 
 
-class Auditor(Agent):
+class Auditor(_DenyPathsAgentMixin, Agent):
     """Cold-start read-only referee for Faithfulness, Math, Decomposition, and Skeptic checks."""
 
-    _permission = Permission(preset="read-only")
+    _permission = Permission(preset="read-only", network=True)
     _skills = ("skeptic",)
 
 
-class Writer(Agent):
+class Writer(_DenyPathsAgentMixin, Agent):
     """Isolated manuscript author; narrowed to read-only in audit mode."""
 
-    _permission = Permission(preset="workspace-write")
+    _permission = Permission(preset="workspace-write", network=True)
     _skills = ("paper-writing",)
 
 
@@ -193,7 +319,7 @@ def _parse_tuple_of_strings(value: Any) -> tuple[str, ...]:
 
 
 class _SeeleParams(FlowParams):
-    """Shared zero-config Seele connection & cluster sizing parameters."""
+    """Shared zero-config Seele connection, cluster sizing, and benchmark guard parameters."""
 
     seele_endpoint: str | None = Field(
         default=None,
@@ -219,6 +345,26 @@ class _SeeleParams(FlowParams):
         description="Automatic retries when seele build reports a transient module infra fault.",
         json_schema_extra={"section": "Seele"},
     )
+    exclude_sources: tuple[str, ...] = Field(
+        default=(),
+        description="Optional Seele search corpus/source patterns to exclude while keeping WebSearch ON.",
+        json_schema_extra={"section": "Seele"},
+    )
+    exclude_same_problem: str = Field(
+        default="",
+        description="Optional problem identifier whose same-problem Lean hits are filtered from seele search.",
+        json_schema_extra={"section": "Seele"},
+    )
+    deny_paths: tuple[str, ...] = Field(
+        default=(),
+        description="Optional sibling host directories denied in agent permissions while keeping WebSearch ON.",
+        json_schema_extra={"section": "Security"},
+    )
+
+    @field_validator("exclude_sources", "deny_paths", mode="before")
+    @classmethod
+    def _validate_guard_tuples(cls, v: Any) -> tuple[str, ...]:
+        return _parse_tuple_of_strings(v)
 
 
 class LiteParams(_SeeleParams):
@@ -262,19 +408,19 @@ class HeavyParams(_SeeleParams):
         description="Optional existing Lean 4 target files whose theorem signatures must be preserved.",
     )
     max_parallel_routes: int = Field(
-        default=2,
+        default=3,
         ge=1,
         le=16,
         description="Concurrency bound for parallel route scouting.",
     )
     max_parallel_nodes: int = Field(
-        default=3,
+        default=8,
         ge=1,
-        le=32,
+        le=64,
         description="Concurrency bound for parallel READY-node compile-fix workers.",
     )
     max_compile_attempts: int = Field(
-        default=3,
+        default=6,
         ge=1,
         le=20,
         description="Compile-fix attempts per node before recording a failure.",
@@ -296,13 +442,13 @@ class FormalizeParams(_SeeleParams):
     """Parameters for ``merlean_flow:formalize``."""
 
     max_parallel_nodes: int = Field(
-        default=3,
+        default=8,
         ge=1,
-        le=32,
+        le=64,
         description="Concurrency bound for parallel READY-node compile-fix workers.",
     )
     max_compile_attempts: int = Field(
-        default=3,
+        default=6,
         ge=1,
         le=20,
         description="Compile-fix attempts per node before recording a failure.",
@@ -316,8 +462,14 @@ class ProveParams(_SeeleParams):
         default=("MerLean/Target.lean",),
         description="Existing Lean 4 file paths containing sorry/admit obligations to prove.",
     )
+    max_parallel_nodes: int = Field(
+        default=8,
+        ge=1,
+        le=64,
+        description="Concurrency bound for parallel file compile-fix workers.",
+    )
     max_compile_attempts: int = Field(
-        default=3,
+        default=6,
         ge=1,
         le=20,
         description="Compile-fix attempts per declaration before recording a failure.",
@@ -362,6 +514,15 @@ class PaperWritingParams(FlowParams):
         default="tex",
         description="Manuscript file format ('tex' or 'md').",
     )
+    deny_paths: tuple[str, ...] = Field(
+        default=(),
+        description="Optional sibling host directories denied in agent permissions while keeping WebSearch ON.",
+    )
+
+    @field_validator("deny_paths", mode="before")
+    @classmethod
+    def _validate_deny_paths(cls, v: Any) -> tuple[str, ...]:
+        return _parse_tuple_of_strings(v)
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +548,15 @@ async def lite(
     ctx: FlowContext,
 ) -> dict[str, Any]:
     """MerLean Lite: NL-first exploration, skeptic debate, and optional Seele certificate up to SILVER."""
-    prover = agents.get("prover")
+    planner = narrow_agent_deny_paths(agents["planner"], params.deny_paths)
+    explorer = narrow_agent_deny_paths(agents["explorer"], params.deny_paths)
+    auditor = narrow_agent_deny_paths(agents["auditor"], params.deny_paths)
+    raw_prover = agents.get("prover")
+    prover = (
+        narrow_agent_deny_paths(raw_prover, params.deny_paths)
+        if raw_prover is not None
+        else None
+    )
     if params.enable_seele_certificate and prover is not None:
         async with open_seele(
             envs["workspace"],
@@ -397,12 +566,14 @@ async def lite(
             seele_account=params.seele_account,
             seele_workers=params.seele_workers,
             max_infra_retries=params.max_infra_retries,
+            exclude_sources=params.exclude_sources,
+            exclude_same_problem=params.exclude_same_problem,
         ) as seele:
             return await run_lite(
                 task,
-                planner=agents["planner"],
-                explorer=agents["explorer"],
-                auditor=agents["auditor"],
+                planner=planner,
+                explorer=explorer,
+                auditor=auditor,
                 prover=prover,
                 workspace=envs["workspace"],
                 seele=seele,
@@ -415,9 +586,9 @@ async def lite(
 
     return await run_lite(
         task,
-        planner=agents["planner"],
-        explorer=agents["explorer"],
-        auditor=agents["auditor"],
+        planner=planner,
+        explorer=explorer,
+        auditor=auditor,
         prover=None,
         workspace=envs["workspace"],
         seele=None,
@@ -447,6 +618,10 @@ async def heavy(
     ctx: FlowContext,
 ) -> dict[str, Any]:
     """MerLean Heavy auto-research: faithful formalization, target freeze, portfolio racing, and GOLD gate."""
+    planner = narrow_agent_deny_paths(agents["planner"], params.deny_paths)
+    prover = narrow_agent_deny_paths(agents["prover"], params.deny_paths)
+    explorer = narrow_agent_deny_paths(agents["explorer"], params.deny_paths)
+    auditor = narrow_agent_deny_paths(agents["auditor"], params.deny_paths)
     async with open_seele(
         envs["workspace"],
         seele_env=envs.get("seele"),
@@ -455,13 +630,15 @@ async def heavy(
         seele_account=params.seele_account,
         seele_workers=params.seele_workers,
         max_infra_retries=params.max_infra_retries,
+        exclude_sources=params.exclude_sources,
+        exclude_same_problem=params.exclude_same_problem,
     ) as seele:
         return await run_auto_research(
             task,
-            planner=agents["planner"],
-            prover=agents["prover"],
-            explorer=agents["explorer"],
-            auditor=agents["auditor"],
+            planner=planner,
+            prover=prover,
+            explorer=explorer,
+            auditor=auditor,
             workspace=envs["workspace"],
             seele=seele,
             ctx=ctx,
@@ -491,6 +668,10 @@ async def formalize(
     ctx: FlowContext,
 ) -> dict[str, Any]:
     """Extract a supplied NL proof/paper into PlanStore and prove the full dependency cone to GOLD."""
+    planner = narrow_agent_deny_paths(agents["planner"], params.deny_paths)
+    prover = narrow_agent_deny_paths(agents["prover"], params.deny_paths)
+    explorer = narrow_agent_deny_paths(agents["explorer"], params.deny_paths)
+    auditor = narrow_agent_deny_paths(agents["auditor"], params.deny_paths)
     async with open_seele(
         envs["workspace"],
         seele_env=envs.get("seele"),
@@ -499,13 +680,15 @@ async def formalize(
         seele_account=params.seele_account,
         seele_workers=params.seele_workers,
         max_infra_retries=params.max_infra_retries,
+        exclude_sources=params.exclude_sources,
+        exclude_same_problem=params.exclude_same_problem,
     ) as seele:
         return await run_formalize(
             task,
-            planner=agents["planner"],
-            prover=agents["prover"],
-            explorer=agents["explorer"],
-            auditor=agents["auditor"],
+            planner=planner,
+            prover=prover,
+            explorer=explorer,
+            auditor=auditor,
             workspace=envs["workspace"],
             seele=seele,
             ctx=ctx,
@@ -532,6 +715,9 @@ async def prove(
     ctx: FlowContext,
 ) -> dict[str, Any]:
     """Fill sorry/admit in existing Lean 4 files while preserving anchored signatures."""
+    prover = narrow_agent_deny_paths(agents["prover"], params.deny_paths)
+    explorer = narrow_agent_deny_paths(agents["explorer"], params.deny_paths)
+    auditor = narrow_agent_deny_paths(agents["auditor"], params.deny_paths)
     async with open_seele(
         envs["workspace"],
         seele_env=envs.get("seele"),
@@ -540,16 +726,19 @@ async def prove(
         seele_account=params.seele_account,
         seele_workers=params.seele_workers,
         max_infra_retries=params.max_infra_retries,
+        exclude_sources=params.exclude_sources,
+        exclude_same_problem=params.exclude_same_problem,
     ) as seele:
         return await run_prove(
             task,
-            prover=agents["prover"],
-            explorer=agents["explorer"],
-            auditor=agents["auditor"],
+            prover=prover,
+            explorer=explorer,
+            auditor=auditor,
             workspace=envs["workspace"],
             seele=seele,
             ctx=ctx,
             target_files=params.target_files,
+            max_parallel_nodes=params.max_parallel_nodes,
             max_compile_attempts=params.max_compile_attempts,
         )
 
@@ -572,6 +761,8 @@ async def translate(
     ctx: FlowContext,
 ) -> dict[str, Any]:
     """Statement-only Lean 4 translation with back-translation & vacuity check (UNGRADED)."""
+    planner = narrow_agent_deny_paths(agents["planner"], params.deny_paths)
+    auditor = narrow_agent_deny_paths(agents["auditor"], params.deny_paths)
     async with open_seele(
         envs["workspace"],
         seele_env=envs.get("seele"),
@@ -580,11 +771,13 @@ async def translate(
         seele_account=params.seele_account,
         seele_workers=params.seele_workers,
         max_infra_retries=params.max_infra_retries,
+        exclude_sources=params.exclude_sources,
+        exclude_same_problem=params.exclude_same_problem,
     ) as seele:
         return await run_translate(
             task,
-            planner=agents["planner"],
-            auditor=agents["auditor"],
+            planner=planner,
+            auditor=auditor,
             workspace=envs["workspace"],
             seele=seele,
             ctx=ctx,
@@ -608,9 +801,10 @@ async def paper_writing(
     ctx: FlowContext,
 ) -> dict[str, Any]:
     """Isolated manuscript composition, -vN refinement, and read-only audit."""
+    writer = narrow_agent_deny_paths(agents["writer"], params.deny_paths)
     return await run_paper_writing(
         task,
-        writer=agents["writer"],
+        writer=writer,
         workspace=envs["workspace"],
         ctx=ctx,
         mode=params.mode,
@@ -646,7 +840,9 @@ __all__ = [
     "formalize",
     "heavy",
     "lite",
+    "narrow_agent_deny_paths",
     "paper_writing",
+    "permission_with_deny_paths",
     "prove",
     "translate",
 ]

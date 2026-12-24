@@ -189,9 +189,11 @@ async def run_lite(
     ):
         search_res = await seele.search(chosen.route, top_k=5)
         prover_session = await prover.spawn()
+        guard_notice = seele.anti_copy_prompt_notice()
         cert_prompt = (
             f"Write a targeted Lean 4 certificate in `{certificate_file}` for:\n{task}\n\n"
             f"SEELE_ENV: {seele.shell_env_assignment()}\n"
+            f"{guard_notice}"
             f"NL PROOF:\n{nl_proof}\n\n"
             f"SEELE SEARCH HITS: {[h.model_dump() for h in search_res.hits]}\n"
             "Ensure zero sorry and standard Lean 4 axioms only."
