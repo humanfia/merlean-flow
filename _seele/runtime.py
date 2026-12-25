@@ -1,11 +1,12 @@
-"""Zero-config 4-tier Seele lifecycle manager and standard CLI client.
+"""Zero-config 4-tier Seele lifecycle manager, standard CLI client, and Scheme C Stock Lean check.
 
-Interacts with Seele strictly via its standard CLI protocol:
+Interacts with Seele via its standard CLI & OpenRPC protocol:
 - ``seele manager start``
 - ``seele worker start --join <endpoint>``
 - ``seele build [--force] --json <PATH>``
 - ``seele search [-k N] --json [--] <QUERY>``
-- Environment variables: ``SEELE_ENDPOINT``, ``SEELE_ACCOUNT``
+- Optional ``stock_compat="scheme_c_v3"`` Stock Lean 4 compatibility check
+- Environment variables: ``SEELE_ENDPOINT``, ``SEELE_ACCOUNT``, ``SEELE_STOCK_COMPAT``
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import tomllib
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -22,8 +24,8 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
 
-from hmz.flows import EnvFileNotFound, EnvPool, ShellEnvMixin
-from pydantic import BaseModel, Field, model_validator
+from hmz.flows import EnvError, EnvFileNotFound, EnvPool, ShellEnvMixin
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
 STANDARD_LEAN_AXIOMS: frozenset[str] = frozenset(
     {"propext", "Classical.choice", "Quot.sound"}
@@ -33,13 +35,14 @@ PROTECTED_SEARCH_SOURCES: frozenset[str] = frozenset(
 )
 
 SeeleTier = Literal["existing", "pool", "node", "local"]
+StockCompatMode = Literal["auto", "scheme_c_v3", "off"]
 
 _SORRY_RE = re.compile(
-    r"\b(?:declaration uses [`']sorry[`']|sorry|admit)\b",
+    r"\b(?:declaration uses [`']sorry[`']|sorry(?:Ax)?|admit)\b",
     re.IGNORECASE,
 )
 _AXIOM_RE = re.compile(
-    r"depends on (?:non-standard )?axioms?(?: that are not allowed)?:\s*\[?([A-Za-z0-9_.,\s']+)\]?",
+    r"depends on (?:non-standard )?axioms?(?: that are not allowed)?:\s*\[?([\w.,\s'«»]+)\]?",
     re.IGNORECASE,
 )
 _ENDPOINT_RE = re.compile(r"((?:tcp|unix)://[^\s\"']+)")
@@ -48,10 +51,14 @@ _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])|(?<=[a-z0-9])(?=[A-Z])")
 _COMPACT_DIGIT_SEP_RE = re.compile(r"_(?=[0-9])")
 _IMPORT_LINE_RE = re.compile(
-    r"^\s*import\s+(?:public\s+|meta\s+|private\s+)?(?:all\s+)?([A-Za-z_][A-Za-z0-9_'.]*)",
+    r"^\s*(?:(?:public|meta|private|all)\s+)*import\s+(?:all\s+)?([A-Za-z_][A-Za-z0-9_'.]*)",
     re.MULTILINE,
 )
 _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_DIAG_LOC_RE = re.compile(
+    r"^(?:(?P<file>[^\s:]+\.lean):)?(?P<line>\d+):(?P<col>\d+):\s*(?:error:\s*)?(?P<text>.+)$",
+    re.DOTALL,
+)
 _EXTERNAL_IMPORT_ROOTS: frozenset[str] = frozenset(
     {
         "Init",
@@ -76,6 +83,75 @@ _EXCLUDED_STAGE_ROOT_LIBS: frozenset[str] = frozenset(
     {"Challenge", "Solution", "Submission", "WorkspaceTest"}
 )
 _UNSOUND_TOKEN_RE = re.compile(r"\b(?:sorry|admit)\b")
+_STOCK_UNSUPPORTED_RC = 204
+
+_STOCK_SH_BOOTSTRAP = (
+    's="$(command -v seele 2>/dev/null || true)"; p=""; '
+    'case "$s" in */*) [ -x "${s%/*}/python" ] && p="${s%/*}/python" ;; esac; '
+    'exec "${p:-python3}" -c "$1" "$2" "$3"'
+)
+
+_STOCK_COMPAT_PY_SCRIPT = """
+import hashlib, json, os, secrets, sys
+try:
+    from seele.build import cli as _c
+    from seele.cluster import api as _api
+except ImportError as exc:
+    sys.stderr.write(f"seele python client unavailable: {exc}\\n")
+    sys.exit(204)
+
+path = sys.argv[1]
+force = sys.argv[2] == "1"
+try:
+    kind, data = _c._blob(path)
+    params = {
+        "kind": kind,
+        "submission": secrets.token_hex(16),
+        "account": os.environ.get(_api.ENV_ACCOUNT, ""),
+        "blob": hashlib.sha256(data).hexdigest(),
+        "stock_compat_mode": "scheme_c_v3",
+    }
+    if force:
+        params["force"] = True
+    client = _c._connect()
+    try:
+        client = _c._route(client)
+        _c._upload(client, data)
+        parts = []
+        def _heard(method, p):
+            if method == "build.progress" and p.get("submission") == params["submission"]:
+                part = p.get("part")
+                if isinstance(part, dict):
+                    parts.append(part)
+        raw = client.call("build.submit", params, on_notify=_heard)
+        whole = _c.reassemble(raw, parts)
+        if isinstance(whole, dict) and isinstance(raw, dict) and "parts" in raw:
+            stock = (
+                dict(whole["scheme_c_results"])
+                if isinstance(whole.get("scheme_c_results"), dict)
+                else {}
+            )
+            for part in parts:
+                sc = part.get("scheme_c_results")
+                if isinstance(sc, dict):
+                    stock.update(sc)
+            if stock or "scheme_c_results" in whole:
+                whole = dict(whole, scheme_c_results=stock)
+    finally:
+        client.close()
+except _api.RpcError as exc:
+    if exc.code in (-32601, -32602):
+        sys.stderr.write(f"scheme_c_v3 unsupported: {exc}\\n")
+        sys.exit(204)
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(125)
+except Exception as exc:
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(125)
+
+sys.stdout.write(json.dumps(whole) + "\\n")
+sys.exit(0 if isinstance(whole, dict) and whole.get("status") == "ok" else 1)
+""".strip()
 
 
 def normalize_problem_id(raw: str) -> str:
@@ -186,7 +262,10 @@ def filter_excluded_search_hits(
         src_low, ds_low = src.strip().lower(), ds.strip().lower()
         local_build = False
         if ds_low == "library" or src_low in ("library", "build"):
-            owner = hit.get("account", "")
+            raw_owner = hit.get("account")
+            if raw_owner is None and isinstance(hit.get("metadata"), Mapping):
+                raw_owner = hit["metadata"].get("account")
+            owner = "" if raw_owner is None else raw_owner
             if not isinstance(owner, str):
                 continue
             owner = owner.strip()
@@ -326,11 +405,13 @@ def _render_staged_module_lakefile(
     target_mod: str,
     staged_root_libs: set[str],
     staged_files: set[str],
+    extra_default_targets: Sequence[str] = (),
 ) -> str:
     pkg_name = str(cfg.get("name") or "merlean_stage")
+    default_targets = list(dict.fromkeys([target_lib, *extra_default_targets]))
     lines: list[str] = [
         f"name = {_toml_val(pkg_name)}",
-        f"defaultTargets = [{_toml_val(target_lib)}]",
+        f"defaultTargets = {_toml_val(default_targets)}",
     ]
     for list_key in ("moreLeanArgs", "weakLeanArgs"):
         vals = cfg.get(list_key)
@@ -361,7 +442,7 @@ def _render_staged_module_lakefile(
             if isinstance(lib, dict) and isinstance(lib.get("name"), str):
                 declared_libs[lib["name"]] = lib
 
-    for root in sorted(staged_root_libs | {target_lib}):
+    for root in sorted(staged_root_libs | set(default_targets)):
         lines.append("")
         lines.append("[[lean_lib]]")
         orig = declared_libs.get(root)
@@ -375,6 +456,9 @@ def _render_staged_module_lakefile(
                 lines.append(f"globs = [{_toml_val(glob_pat)}]")
             else:
                 lines.append(f"globs = [{_toml_val(target_mod)}]")
+        elif root in extra_default_targets and has_root_file and not has_submodules:
+            lines.append(f"roots = [{_toml_val(root)}]")
+            lines.append(f"globs = [{_toml_val(root)}]")
         elif has_submodules:
             glob_pat = f"{root}.*" if has_root_file else f"{root}.+"
             lines.append(f"globs = [{_toml_val(glob_pat)}]")
@@ -425,7 +509,7 @@ class SeeleFileStatus(BaseModel):
 
     file: str
     status: str
-    clean: bool | None = None
+    clean: StrictBool | None = None
     error_kind: str | None = None
 
 
@@ -435,13 +519,16 @@ class SeeleBuildResult(BaseModel):
     status: Literal["ok", "failed"]
     modules: list[SeeleModuleResult] = Field(default_factory=list)
     files: list[SeeleFileStatus] = Field(default_factory=list)
+    messages: list[SeeleMessage] = Field(default_factory=list)
     error: str | None = None
     error_kind: str | None = None
+    clean: StrictBool | None = None
+    retryable: StrictBool | None = None
     attempts: int = 1
 
     @property
     def all_messages(self) -> list[SeeleMessage]:
-        return [msg for mod in self.modules for msg in mod.messages]
+        return [*self.messages, *(msg for mod in self.modules for msg in mod.messages)]
 
     @property
     def has_infra_fault(self) -> bool:
@@ -454,6 +541,38 @@ class SeeleBuildResult(BaseModel):
     @property
     def error_messages(self) -> list[SeeleMessage]:
         return [m for m in self.all_messages if m.severity.lower() == "error"]
+
+    @property
+    def has_valid_verdict(self) -> bool:
+        """Check positive evidence before applying workflow-specific axiom policy."""
+        return (
+            self.status == "ok"
+            and self.clean is not False
+            and self.error is None
+            and self.error_kind is None
+            and bool(self.modules)
+            and all(m.name and m.state in ("built", "cached") for m in self.modules)
+            and all(
+                f.file
+                and f.status == "ok"
+                and f.clean is not False
+                and f.error_kind is None
+                for f in self.files
+            )
+        )
+
+    def covers_single_file(self, path: str) -> bool:
+        """The CLI uploads a single file as one content-addressed module."""
+        if len(self.files) != 1:
+            return False
+        file = self.files[0].file.removeprefix("./")
+        if file == path.removeprefix("./"):
+            return True
+        return (
+            re.fullmatch(r"Seele/S[0-9a-f]{64}\.lean", file) is not None
+            and len(self.modules) == 1
+            and self.modules[0].name == file.removesuffix(".lean").replace("/", ".")
+        )
 
     @property
     def warning_messages(self) -> list[SeeleMessage]:
@@ -489,8 +608,7 @@ class SeeleBuildResult(BaseModel):
     def is_clean_kernel_proof(self) -> bool:
         """True iff build succeeded with zero errors, zero infra faults, zero sorry, and standard axioms only."""
         return (
-            self.status == "ok"
-            and not self.has_infra_fault
+            self.has_valid_verdict
             and not self.error_messages
             and not self.has_sorry_or_admit
             and not self.non_standard_axioms
@@ -518,7 +636,7 @@ class SeeleSearchHit(BaseModel):
         if merged.get("module") is None:
             merged["module"] = ""
         if merged.get("source") is None:
-            merged["source"] = "mathlib"
+            merged["source"] = merged.get("dataset") or "mathlib"
         if not merged.get("signature") and isinstance(merged.get("statement"), str):
             merged["signature"] = merged["statement"]
         raw_doc = merged.get("doc")
@@ -543,6 +661,14 @@ def _env_prefix(endpoint: str | None, account: str | None) -> list[str]:
     if account:
         prefix.append(f"SEELE_ACCOUNT={account}")
     return prefix if len(prefix) > 1 else []
+
+
+def _build_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject build records with ambiguous fields."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate Seele build field")
+    return result
 
 
 def _extract_json_payload(raw: str) -> Any:
@@ -595,8 +721,177 @@ def _parse_service_spec(spec: str) -> str | None:
     return None
 
 
+def _normalize_stock_compat(mode: str) -> StockCompatMode:
+    cleaned = mode.strip().lower()
+    if cleaned in ("auto", "scheme_c_v3", "off"):
+        return cleaned  # type: ignore[return-value]
+    raise ValueError(
+        f"invalid stock_compat mode {mode!r}; expected 'auto', 'scheme_c_v3', or 'off'"
+    )
+
+
+def _stock_row_error_messages(
+    mod_name: str, row: Mapping[str, Any]
+) -> list[SeeleMessage]:
+    row_file = str(
+        row.get("file") or (f"{mod_name.replace('.', '/')}.lean" if mod_name else "")
+    )
+    msgs: list[SeeleMessage] = []
+    raw_diags = row.get("diagnostics")
+    if isinstance(raw_diags, list):
+        for item in raw_diags:
+            if isinstance(item, Mapping):
+                pos = item.get("pos") if isinstance(item.get("pos"), Mapping) else {}
+                line = int(item.get("line", pos.get("line", 0)) or 0)
+                col = int(item.get("column", pos.get("column", 0)) or 0)
+                text = str(
+                    item.get("text") or item.get("data") or item.get("message") or item
+                )
+                file_name = str(item.get("file") or row_file)
+                msgs.append(
+                    SeeleMessage(
+                        severity="error",
+                        file=file_name,
+                        line=line,
+                        column=col,
+                        text=text,
+                    )
+                )
+            elif item is not None:
+                raw_text = str(item).strip()
+                if not raw_text:
+                    continue
+                loc = _DIAG_LOC_RE.match(raw_text)
+                if loc:
+                    msgs.append(
+                        SeeleMessage(
+                            severity="error",
+                            file=loc.group("file") or row_file,
+                            line=int(loc.group("line")),
+                            column=int(loc.group("col")),
+                            text=loc.group("text").strip(),
+                        )
+                    )
+                else:
+                    msgs.append(
+                        SeeleMessage(
+                            severity="error",
+                            file=row_file,
+                            text=raw_text,
+                        )
+                    )
+
+    status = row.get("status")
+    if status == "adapted_pass" or row.get("source_modified") is True:
+        rules = row.get("applied_rules")
+        rule_desc = list(rules) if isinstance(rules, list) else []
+        msgs.append(
+            SeeleMessage(
+                severity="error",
+                file=row_file,
+                text=(
+                    f"Stock Lean compatibility check required source adaptation "
+                    f"(module={mod_name}, rules={rule_desc}); proof exceeded default "
+                    "Stock Lean limits (maxHeartbeats=200000 / synthInstance.maxHeartbeats=20000) "
+                    "— simplify tactics or add a scoped `set_option ... in` inside the proof"
+                ),
+            )
+        )
+    nanoda_chk = row.get("nanoda_check")
+    if row.get("nanoda_only_divergences") or (
+        isinstance(nanoda_chk, Mapping) and nanoda_chk.get("verdict") == "fail"
+    ):
+        msgs.append(
+            SeeleMessage(
+                severity="error",
+                file=row_file,
+                text=f"nanoda kernel check rejected {mod_name}",
+            )
+        )
+    if not msgs:
+        msgs.append(
+            SeeleMessage(
+                severity="error",
+                file=row_file,
+                text=f"Stock Lean compatibility check failed ({status}) for {mod_name}",
+            )
+        )
+    return msgs
+
+
+def _apply_scheme_c_verdicts(
+    result: SeeleBuildResult, stock: Mapping[str, Any]
+) -> SeeleBuildResult:
+    """Convert non-native ``scheme_c_results`` into compiler ``verdict`` diagnostics."""
+    bad_by_mod: dict[str, list[SeeleMessage]] = {}
+    bad_files: set[str] = set()
+    for mod_name, row in stock.items():
+        nanoda_chk = row.get("nanoda_check")
+        is_native_ok = (
+            row.get("status") == "native_pass"
+            and row.get("source_modified") is not True
+            and row.get("stock_verified") is not False
+            and not row.get("nanoda_only_divergences")
+            and not (
+                isinstance(nanoda_chk, Mapping) and nanoda_chk.get("verdict") == "fail"
+            )
+        )
+        if not is_native_ok:
+            msgs = _stock_row_error_messages(mod_name, row)
+            bad_by_mod[mod_name] = msgs
+            row_file = str(
+                row.get("file")
+                or (f"{mod_name.replace('.', '/')}.lean" if mod_name else "")
+            ).removeprefix("./")
+            if row_file:
+                bad_files.add(row_file)
+
+    if not bad_by_mod:
+        return result
+
+    seen_mods: set[str] = set()
+    updated_modules: list[SeeleModuleResult] = []
+    for mod in result.modules:
+        extra = bad_by_mod.get(mod.name)
+        if extra is not None:
+            seen_mods.add(mod.name)
+            updated_modules.append(
+                mod.model_copy(
+                    update={
+                        "state": "failed",
+                        "messages": [*mod.messages, *extra],
+                    }
+                )
+            )
+        else:
+            updated_modules.append(mod)
+    for mod_name, extra in bad_by_mod.items():
+        if mod_name not in seen_mods:
+            updated_modules.append(
+                SeeleModuleResult(name=mod_name, state="failed", messages=extra)
+            )
+
+    updated_files = [
+        f.model_copy(update={"status": "failed", "clean": False})
+        if f.file.removeprefix("./") in bad_files
+        else f
+        for f in result.files
+    ]
+    first_msg = next(iter(bad_by_mod.values()))[0].text
+    return result.model_copy(
+        update={
+            "status": "failed",
+            "clean": False,
+            "error_kind": "verdict",
+            "error": result.error or first_msg,
+            "modules": updated_modules,
+            "files": updated_files,
+        }
+    )
+
+
 class SeeleClient:
-    """Async wrapper over the standard ``seele`` CLI (`build` and `search`)."""
+    """Async wrapper over the standard ``seele`` CLI (`build`, `search`, and Scheme C check)."""
 
     def __init__(
         self,
@@ -609,6 +904,8 @@ class SeeleClient:
         retry_delay_seconds: float = 0.25,
         exclude_sources: tuple[str, ...] = (),
         exclude_same_problem: str = "",
+        stock_compat: StockCompatMode = "auto",
+        service_backed: bool = False,
     ) -> None:
         self._env = env
         self.endpoint = endpoint
@@ -620,7 +917,23 @@ class SeeleClient:
             s.strip() for s in exclude_sources if s and s.strip()
         )
         self.exclude_same_problem: str = exclude_same_problem.strip()
+        self.stock_compat: StockCompatMode = _normalize_stock_compat(stock_compat)
+        self._service_backed = service_backed
         self._is_lake_project: bool | None = None
+
+    @property
+    def effective_stock_compat(self) -> Literal["scheme_c_v3", "off"]:
+        """Resolve ``stock_compat`` (`scheme_c_v3` on live `@service` bridges or explicit opt-in)."""
+        if self.stock_compat == "scheme_c_v3":
+            return "scheme_c_v3"
+        if self.stock_compat == "off":
+            return "off"
+        env_raw = os.environ.get("SEELE_STOCK_COMPAT", "").strip()
+        if env_raw:
+            resolved = _normalize_stock_compat(env_raw)
+            if resolved != "auto":
+                return resolved
+        return "scheme_c_v3" if self._service_backed else "off"
 
     @property
     def effective_excluded_sources(self) -> tuple[str, ...]:
@@ -643,9 +956,9 @@ class SeeleClient:
 
     def shell_env_assignment(self) -> str:
         """Return ``SEELE_ENDPOINT=... [SEELE_ACCOUNT=...]`` for agent shell prompts."""
-        parts = [f"SEELE_ENDPOINT={self.endpoint}"]
+        parts = [f"SEELE_ENDPOINT={shlex.quote(self.endpoint)}"]
         if self.account:
-            parts.append(f"SEELE_ACCOUNT={self.account}")
+            parts.append(f"SEELE_ACCOUNT={shlex.quote(self.account)}")
         return " ".join(parts)
 
     async def _read_env_text(self, rel_path: str) -> str | None:
@@ -727,11 +1040,22 @@ class SeeleClient:
             if any(self._glob_matches_mod(g, target_mod) for g in globs):
                 return True
 
-        # Check direct imports of root `.lean` files for defaultTargets
-        for dt in default_targets:
-            root_src = await self._read_env_text(f"{dt.replace('.', '/')}.lean")
-            if root_src and target_mod in _extract_local_imports(root_src):
-                return True
+        # Follow transitive local imports reachable from defaultTargets root `.lean` files.
+        queue: list[str] = list(default_targets)
+        visited: set[str] = set()
+        while queue:
+            mod_name = queue.pop(0)
+            if mod_name in visited:
+                continue
+            visited.add(mod_name)
+            src = await self._read_env_text(f"{mod_name.replace('.', '/')}.lean")
+            if not src:
+                continue
+            for imp in _extract_local_imports(src):
+                if imp == target_mod:
+                    return True
+                if imp not in visited:
+                    queue.append(imp)
         return False
 
     async def _stage_isolated_lake_module(
@@ -741,6 +1065,8 @@ class SeeleClient:
         lake_cfg: dict[str, Any],
         raw_toolchain: str,
         target_src: str,
+        required_paths: Sequence[str] = (),
+        include_solution: bool = False,
     ) -> str | None:
         write_fn = getattr(self._env, "write", None)
         if not callable(write_fn):
@@ -760,6 +1086,25 @@ class SeeleClient:
         staged_root_libs: set[str] = {target_lib}
         local_deps: dict[str, str] = {}
         pending_mods: list[str] = list(_extract_local_imports(target_src))
+        for req_path in required_paths:
+            clean_req = req_path.removeprefix("./")
+            if clean_req.endswith(".lean"):
+                req_mod = clean_req.removesuffix(".lean").replace("/", ".")
+                if req_mod not in pending_mods:
+                    pending_mods.append(req_mod)
+
+        extra_default_targets: list[str] = []
+        if include_solution and norm_path != "Solution.lean":
+            sol_src = await self._read_env_text("Solution.lean")
+            if sol_src is not None and not _UNSOUND_TOKEN_RE.search(
+                _strip_lean_comments_and_strings(sol_src)
+            ):
+                local_deps["Solution.lean"] = sol_src
+                staged_root_libs.add("Solution")
+                extra_default_targets.append("Solution")
+                for imp in _extract_local_imports(sol_src):
+                    if imp not in pending_mods:
+                        pending_mods.append(imp)
 
         raw_libs = lake_cfg.get("lean_lib")
         if isinstance(raw_libs, list):
@@ -792,7 +1137,7 @@ class SeeleClient:
                 continue
             inspected.add(mod_name)
             root = mod_name.split(".", 1)[0]
-            if root in _EXTERNAL_IMPORT_ROOTS:
+            if root in _EXTERNAL_IMPORT_ROOTS or root == "Challenge":
                 continue
             rel_path = f"{mod_name.replace('.', '/')}.lean"
             if rel_path == norm_path or rel_path in local_deps:
@@ -822,6 +1167,7 @@ class SeeleClient:
             target_mod=target_mod,
             staged_root_libs=staged_root_libs,
             staged_files=staged_files,
+            extra_default_targets=extra_default_targets,
         )
         await write_fn(f"{stage_dir}/lakefile.toml", staged_toml.encode("utf-8"))
         return stage_dir
@@ -833,11 +1179,15 @@ class SeeleClient:
         prefix = f"{stage_dir.strip('/')}/"
 
         def clean_file(f: str) -> str:
-            norm = f.lstrip("./")
+            norm = f.removeprefix("./")
             return norm.removeprefix(prefix) if norm.startswith(prefix) else f
 
         new_files = [
             f.model_copy(update={"file": clean_file(f.file)}) for f in parsed.files
+        ]
+        new_msgs = [
+            msg.model_copy(update={"file": clean_file(msg.file)}) if msg.file else msg
+            for msg in parsed.messages
         ]
         new_mods = [
             mod.model_copy(
@@ -852,91 +1202,79 @@ class SeeleClient:
             )
             for mod in parsed.modules
         ]
-        return parsed.model_copy(update={"files": new_files, "modules": new_mods})
+        return parsed.model_copy(
+            update={"files": new_files, "messages": new_msgs, "modules": new_mods}
+        )
 
     @staticmethod
     def _scope_project_build(
-        parsed: SeeleBuildResult, requested_path: str
+        parsed: SeeleBuildResult,
+        requested_path: str,
+        required_paths: tuple[str, ...] = (),
     ) -> SeeleBuildResult:
-        """Scope a split Lake project build (``seele build .``) to ``requested_path``."""
-        norm_path = requested_path.strip().lstrip("./")
-        if (
-            not norm_path
-            or norm_path == "."
-            or parsed.has_infra_fault
-            or not parsed.files
-        ):
+        """A default-target build is evidence only for files it actually built."""
+        path = requested_path.removeprefix("./")
+        if not path or path == "." or parsed.has_infra_fault:
             return parsed
-
-        files_by_name = {f.file.lstrip("./"): f for f in parsed.files}
-        if norm_path not in files_by_name:
-            return parsed
-
-        required_files = [norm_path]
-        if norm_path == "Submission.lean" and "Solution.lean" in files_by_name:
-            required_files.append("Solution.lean")
-
-        all_required_ok = all(
-            files_by_name[f].status == "ok" and files_by_name[f].clean is not False
-            for f in required_files
-        )
-        scoped_files = [files_by_name[f] for f in required_files]
-
-        if all_required_ok:
-            excluded_root_files = {"Challenge.lean", "Submission.lean", "Solution.lean"}
-            excluded_root_files.difference_update(required_files)
-            clean_modules: list[SeeleModuleResult] = []
-            for mod in parsed.modules:
-                if mod.state not in ("built", "cached"):
-                    continue
-                if (
-                    norm_path != "Submission.lean"
-                    and mod.name in ("Challenge", "Submission", "Solution")
-                    and f"{mod.name}.lean" not in required_files
-                ):
-                    continue
-                scoped_msgs = [
-                    msg
-                    for msg in mod.messages
-                    if not msg.file or msg.file.lstrip("./") not in excluded_root_files
-                ]
-                clean_modules.append(mod.model_copy(update={"messages": scoped_msgs}))
-            return parsed.model_copy(
-                update={
-                    "status": "ok",
-                    "modules": clean_modules,
-                    "files": scoped_files,
-                    "error": None,
-                    "error_kind": None,
-                }
+        root = path == "Submission.lean"
+        files = {f.file.removeprefix("./"): f for f in parsed.files}
+        modules = {m.name: m for m in parsed.modules}
+        required = {path, *(p.removeprefix("./") for p in required_paths)}
+        if root:
+            # Only the immutable Challenge template may still contain holes.
+            required.add("Solution.lean")
+            required.update(f for f in files if f != "Challenge.lean")
+        names = {f.removesuffix(".lean").replace("/", ".") for f in required}
+        missing = sorted((required - files.keys()) | (names - modules.keys()))
+        error = parsed.error
+        if missing:
+            error = (
+                f"missing Lake build evidence for {', '.join(missing)} (check imports)"
             )
+        elif len(files) != len(parsed.files) or len(modules) != len(parsed.modules):
+            error = "duplicate project file or module verdict"
+        elif any(
+            files[f].status != "ok"
+            or files[f].clean is not True
+            or files[f].error_kind is not None
+            for f in required
+        ) or any(modules[name].state not in ("built", "cached") for name in names):
+            error = error or f"unclean Lake verdict for {path}"
+        elif parsed.status == "failed" and not (
+            any(m.state == "failed" for m in parsed.modules)
+            or any(f.status != "ok" or f.clean is False for f in parsed.files)
+        ):
+            error = error or "unexplained project failure"
 
-        # Exclude unrelated frozen template `Challenge.lean` (and `Submission.lean`/`Solution.lean`
-        # when building an individual helper module) diagnostics unless requested directly.
-        unrelated_roots = {"Challenge.lean"}
-        if norm_path not in ("Submission.lean", "Solution.lean", "Challenge.lean"):
-            unrelated_roots.update({"Submission.lean", "Solution.lean"})
-        filtered_modules: list[SeeleModuleResult] = []
+        def keep_message(msg: SeeleMessage) -> bool:
+            file = msg.file.removeprefix("./")
+            return not file or file in required or (root and file != "Challenge.lean")
+
+        scoped_modules = []
         for mod in parsed.modules:
-            if f"{mod.name}.lean" in unrelated_roots:
+            if root and mod.name == "Challenge":
                 continue
-            msgs = [
-                msg
-                for msg in mod.messages
-                if not msg.file or msg.file.lstrip("./") not in unrelated_roots
-            ]
-            if msgs != mod.messages:
-                filtered_modules.append(mod.model_copy(update={"messages": msgs}))
-            else:
-                filtered_modules.append(mod)
-
-        return parsed.model_copy(
+            if not root and mod.name not in names:
+                continue
+            if mod.state not in ("built", "cached"):
+                error = error or f"failed Lake module {mod.name}"
+            scoped_modules.append(mod)
+        result = parsed.model_copy(
             update={
-                "status": "failed",
-                "modules": filtered_modules,
-                "files": scoped_files,
+                "files": [
+                    f for f in parsed.files if f.file.removeprefix("./") in required
+                ],
+                "modules": scoped_modules,
+                "messages": [m for m in parsed.messages if keep_message(m)],
+                "error": error,
+                "error_kind": "verdict" if error else None,
+                "status": "failed" if error else "ok",
+                "clean": not error,
             }
         )
+        if result.error_messages:
+            return result.model_copy(update={"status": "failed", "clean": False})
+        return result
 
     async def _exec_build_with_retries(
         self,
@@ -945,58 +1283,239 @@ class SeeleClient:
         force: bool,
         timeout: float,
         scope_path: str | None = None,
+        required_paths: tuple[str, ...] = (),
         stage_dir: str | None = None,
     ) -> SeeleBuildResult:
-        argv = [*_env_prefix(self.endpoint, self.account), "seele", "build"]
-        if force:
-            argv.append("--force")
-        argv.extend(["--json", cli_target])
-
-        last_result: SeeleBuildResult | None = None
         for attempt in range(1, self.max_infra_retries + 1):
-            exec_res = await self._env.exec(argv, timeout=timeout)
-            parsed = self._parse_build_output(
-                exec_res.returncode, exec_res.stdout, exec_res.stderr, attempt=attempt
+            argv = [*_env_prefix(self.endpoint, self.account), "seele", "build"]
+            if force or attempt > 1:
+                argv.append("--force")
+            argv.extend(["--json", cli_target])
+            try:
+                exec_res = await self._env.exec(argv, timeout=timeout)
+            except (EnvError, OSError) as exc:
+                parsed = SeeleBuildResult(
+                    status="failed",
+                    error_kind="infra",
+                    error=f"seele build unavailable ({type(exc).__name__})",
+                    attempts=attempt,
+                )
+            else:
+                parsed = self._parse_build_output(
+                    exec_res.returncode,
+                    exec_res.stdout,
+                    exec_res.stderr,
+                    attempt=attempt,
+                )
+            if stage_dir is not None and not parsed.has_infra_fault:
+                parsed = self._strip_stage_prefix(parsed, stage_dir)
+            if scope_path is not None and not parsed.has_infra_fault:
+                parsed = self._scope_project_build(parsed, scope_path, required_paths)
+            elif (
+                scope_path is None
+                and parsed.status == "ok"
+                and cli_target.endswith(".lean")
+                and not parsed.covers_single_file(cli_target)
+            ):
+                return SeeleBuildResult(
+                    status="failed",
+                    error_kind="infra",
+                    error="seele did not return a verdict for the requested file",
+                    attempts=attempt,
+                )
+            if (
+                not parsed.has_infra_fault
+                or parsed.retryable is False
+                or attempt == self.max_infra_retries
+            ):
+                return parsed
+            if self.retry_delay_seconds > 0:
+                await asyncio.sleep(self.retry_delay_seconds * 2 ** (attempt - 1))
+        raise AssertionError("empty build attempt budget")
+
+    async def _exec_stock_compat_with_retries(
+        self,
+        cli_target: str,
+        *,
+        force: bool,
+        timeout: float,
+        scope_path: str | None = None,
+        required_paths: tuple[str, ...] = (),
+        stage_dir: str | None = None,
+    ) -> SeeleBuildResult | None:
+        allow_fallback = (
+            self.stock_compat == "auto"
+            and not os.environ.get("SEELE_STOCK_COMPAT", "").strip()
+        )
+        for attempt in range(1, self.max_infra_retries + 1):
+            argv = [
+                *_env_prefix(self.endpoint, self.account),
+                "sh",
+                "-c",
+                _STOCK_SH_BOOTSTRAP,
+                "seele-stock-check",
+                _STOCK_COMPAT_PY_SCRIPT,
+                cli_target,
+                "1" if (force or attempt > 1) else "0",
+            ]
+            try:
+                exec_res = await self._env.exec(argv, timeout=timeout)
+            except (EnvError, OSError) as exc:
+                parsed = SeeleBuildResult(
+                    status="failed",
+                    error_kind="infra",
+                    error=f"seele stock check unavailable ({type(exc).__name__})",
+                    attempts=attempt,
+                )
+            else:
+                if exec_res.returncode == _STOCK_UNSUPPORTED_RC:
+                    if allow_fallback:
+                        return None
+                    return SeeleBuildResult(
+                        status="failed",
+                        error_kind="infra",
+                        retryable=False,
+                        error=(
+                            exec_res.stderr.strip()
+                            or "scheme_c_v3 stock check unsupported by runtime"
+                        ),
+                        attempts=attempt,
+                    )
+                parsed = self._parse_build_output(
+                    exec_res.returncode,
+                    exec_res.stdout,
+                    exec_res.stderr,
+                    attempt=attempt,
+                )
+            if stage_dir is not None and not parsed.has_infra_fault:
+                parsed = self._strip_stage_prefix(parsed, stage_dir)
+            if scope_path is not None and not parsed.has_infra_fault:
+                parsed = self._scope_project_build(parsed, scope_path, required_paths)
+            elif (
+                scope_path is None
+                and parsed.status == "ok"
+                and cli_target.endswith(".lean")
+                and not parsed.covers_single_file(cli_target)
+            ):
+                return SeeleBuildResult(
+                    status="failed",
+                    error_kind="infra",
+                    error="seele stock check did not return a verdict for the requested file",
+                    attempts=attempt,
+                )
+            if (
+                not parsed.has_infra_fault
+                or parsed.retryable is False
+                or attempt == self.max_infra_retries
+            ):
+                return parsed
+            if self.retry_delay_seconds > 0:
+                await asyncio.sleep(self.retry_delay_seconds * 2 ** (attempt - 1))
+        raise AssertionError("empty stock check attempt budget")
+
+    async def _run_stock_compat_check(
+        self,
+        path: str,
+        *,
+        use_project_root: bool,
+        required_paths: tuple[str, ...],
+        lake_cfg: dict[str, Any] | None,
+        raw_toolchain: str | None,
+        target_src: str | None,
+        force: bool,
+        timeout: float,
+    ) -> SeeleBuildResult | None:
+        norm_path = path.strip().removeprefix("./")
+        if not use_project_root:
+            return await self._exec_stock_compat_with_retries(
+                path, force=force, timeout=timeout
+            )
+
+        # Stage an isolated Lake directory without `Challenge.lean` so template `sorry`
+        # holes in `Challenge.lean` never trigger Scheme C batch rollback on `.`.
+        if (
+            lake_cfg is not None
+            and raw_toolchain is not None
+            and target_src is not None
+            and norm_path.endswith(".lean")
+            and norm_path != "Challenge.lean"
+        ):
+            stage_dir = await self._stage_isolated_lake_module(
+                norm_path,
+                lake_cfg=lake_cfg,
+                raw_toolchain=raw_toolchain,
+                target_src=target_src,
+                required_paths=required_paths,
+                include_solution=(norm_path == "Submission.lean"),
             )
             if stage_dir is not None:
-                parsed = self._strip_stage_prefix(parsed, stage_dir)
-            if scope_path is not None:
-                parsed = self._scope_project_build(parsed, scope_path)
-            last_result = parsed
-            if not parsed.has_infra_fault:
-                return parsed
-            if attempt < self.max_infra_retries and self.retry_delay_seconds > 0:
-                await asyncio.sleep(self.retry_delay_seconds)
+                try:
+                    return await self._exec_stock_compat_with_retries(
+                        stage_dir,
+                        force=force,
+                        timeout=timeout,
+                        scope_path=norm_path,
+                        required_paths=required_paths,
+                        stage_dir=stage_dir,
+                    )
+                finally:
+                    with suppress(Exception):
+                        await self._env.exec(["rm", "-rf", "--", stage_dir])
 
-        assert last_result is not None
-        return last_result
+        return await self._exec_stock_compat_with_retries(
+            ".",
+            force=force,
+            timeout=timeout,
+            scope_path=norm_path,
+            required_paths=required_paths,
+        )
 
     async def build(
         self,
         path: str,
         *,
         force: bool = False,
+        required_paths: tuple[str, ...] = (),
         timeout: float = 600.0,
     ) -> SeeleBuildResult:
         """Run ``seele build [--force] --json <path>`` with automatic ``infra`` fault retries."""
-        norm_path = path.strip().lstrip("./")
+        norm_path = path.strip().removeprefix("./")
         use_project_root = (
             bool(norm_path) and norm_path != "." and await self._detect_lake_project()
         )
+        if not use_project_root and (required_paths or norm_path == "Submission.lean"):
+            return SeeleBuildResult(
+                status="failed",
+                error_kind="infra",
+                retryable=False,
+                error="submission verification needs the frozen Lake project",
+            )
         if not use_project_root:
-            return await self._exec_build_with_retries(
+            primary = await self._exec_build_with_retries(
                 path, force=force, timeout=timeout
             )
+            if (
+                primary.is_clean_kernel_proof
+                and self.effective_stock_compat == "scheme_c_v3"
+            ):
+                stock_res = await self._run_stock_compat_check(
+                    path,
+                    use_project_root=False,
+                    required_paths=(),
+                    lake_cfg=None,
+                    raw_toolchain=None,
+                    target_src=None,
+                    force=force,
+                    timeout=timeout,
+                )
+                if stock_res is not None and not stock_res.is_clean_kernel_proof:
+                    return stock_res
+            return primary
 
         lake_cfg: dict[str, Any] | None = None
         raw_toolchain: str | None = None
         target_src: str | None = None
-        if norm_path.endswith(".lean") and norm_path not in (
-            "Submission.lean",
-            "Challenge.lean",
-            "Solution.lean",
-            "WorkspaceTest.lean",
-        ):
+        if norm_path.endswith(".lean"):
             raw_lakefile = await self._read_env_text("lakefile.toml")
             raw_toolchain = await self._read_env_text("lean-toolchain")
             target_src = await self._read_env_text(norm_path)
@@ -1006,14 +1525,20 @@ class SeeleClient:
                     if isinstance(loaded, dict):
                         lake_cfg = loaded
 
-        # Fast-path for un-imported helper modules (e.g. `Submission/ProperCohomology.lean`
+        # Fast-path for un-imported helper modules (e.g. direct `client.build("Submission/Helper.lean")`
         # before `Submission.lean` imports it): stage an isolated Lake build targeting just
-        # `norm_path` + its transitive dependencies so `Challenge.lean`/`Submission.lean`
-        # `sorry`s never pollute or skip the helper build.
+        # `norm_path` + its transitive dependencies.
         if (
             lake_cfg is not None
             and raw_toolchain is not None
             and target_src is not None
+            and norm_path
+            not in (
+                "Submission.lean",
+                "Challenge.lean",
+                "Solution.lean",
+                "WorkspaceTest.lean",
+            )
             and not await self._is_module_reachable_from_default_targets(
                 lake_cfg, norm_path
             )
@@ -1023,51 +1548,63 @@ class SeeleClient:
                 lake_cfg=lake_cfg,
                 raw_toolchain=raw_toolchain,
                 target_src=target_src,
+                required_paths=required_paths,
             )
             if stage_dir is not None:
                 try:
-                    return await self._exec_build_with_retries(
+                    staged_res = await self._exec_build_with_retries(
                         stage_dir,
                         force=force,
                         timeout=timeout,
                         scope_path=norm_path,
+                        required_paths=required_paths,
                         stage_dir=stage_dir,
                     )
+                    if (
+                        staged_res.is_clean_kernel_proof
+                        and self.effective_stock_compat == "scheme_c_v3"
+                    ):
+                        stock_res = await self._exec_stock_compat_with_retries(
+                            stage_dir,
+                            force=force,
+                            timeout=timeout,
+                            scope_path=norm_path,
+                            required_paths=required_paths,
+                            stage_dir=stage_dir,
+                        )
+                        if (
+                            stock_res is not None
+                            and not stock_res.is_clean_kernel_proof
+                        ):
+                            return stock_res
+                    return staged_res
                 finally:
                     with suppress(Exception):
                         await self._env.exec(["rm", "-rf", "--", stage_dir])
 
         root_res = await self._exec_build_with_retries(
-            ".", force=force, timeout=timeout, scope_path=norm_path
+            ".",
+            force=force,
+            timeout=timeout,
+            scope_path=norm_path,
+            required_paths=required_paths,
         )
-        # Fallback if `seele build .` omitted `norm_path` from `files` despite transitive import check
         if (
-            lake_cfg is not None
-            and raw_toolchain is not None
-            and target_src is not None
-            and not root_res.has_infra_fault
-            and root_res.files
-            and norm_path not in {f.file.lstrip("./") for f in root_res.files}
+            root_res.is_clean_kernel_proof
+            and self.effective_stock_compat == "scheme_c_v3"
         ):
-            stage_dir = await self._stage_isolated_lake_module(
+            stock_res = await self._run_stock_compat_check(
                 norm_path,
+                use_project_root=True,
+                required_paths=required_paths,
                 lake_cfg=lake_cfg,
                 raw_toolchain=raw_toolchain,
                 target_src=target_src,
+                force=force,
+                timeout=timeout,
             )
-            if stage_dir is not None:
-                try:
-                    return await self._exec_build_with_retries(
-                        stage_dir,
-                        force=force,
-                        timeout=timeout,
-                        scope_path=norm_path,
-                        stage_dir=stage_dir,
-                    )
-                finally:
-                    with suppress(Exception):
-                        await self._env.exec(["rm", "-rf", "--", stage_dir])
-
+            if stock_res is not None and not stock_res.is_clean_kernel_proof:
+                return stock_res
         return root_res
 
     async def search(
@@ -1096,14 +1633,16 @@ class SeeleClient:
             "--",
             query,
         ]
-        exec_res = await self._env.exec(argv, timeout=timeout)
-        if not exec_res.stdout.strip():
-            err = (
-                exec_res.stderr.strip()
-                or f"seele search exited with {exec_res.returncode}"
-            )
+        try:
+            exec_res = await self._env.exec(argv, timeout=timeout)
+        except (EnvError, OSError) as exc:
             return SeeleSearchResult(
-                query=query, hits=[], error=err if exec_res.returncode != 0 else None
+                query=query, error=f"seele search unavailable ({type(exc).__name__})"
+            )
+        if exec_res.returncode != 0 or not exec_res.stdout.strip():
+            return SeeleSearchResult(
+                query=query,
+                error=f"seele search returned no valid results (rc={exec_res.returncode})",
             )
 
         try:
@@ -1134,26 +1673,59 @@ class SeeleClient:
         *,
         attempt: int,
     ) -> SeeleBuildResult:
-        if stdout.strip():
-            try:
-                payload = _extract_json_payload(stdout)
-                if isinstance(payload, dict):
-                    result = SeeleBuildResult.model_validate(payload)
-                    return result.model_copy(update={"attempts": attempt})
-            except Exception as exc:
-                return SeeleBuildResult(
-                    status="failed",
-                    error=f"invalid seele build JSON (rc={returncode}): {exc}; stderr={stderr.strip()}",
-                    attempts=attempt,
-                )
+        # The CLI emits progress on stderr and exactly one JSON result on stdout.
+        # Never promote an empty or partial response by scoping its file rows.
+        try:
+            payload = json.loads(stdout, object_pairs_hook=_build_object)
+            result = SeeleBuildResult.model_validate(payload)
+        except (ValueError, TypeError):
+            return SeeleBuildResult(
+                status="failed",
+                error_kind="infra",
+                retryable=returncode not in (2, 126, 127, 130, 143),
+                error=f"missing or invalid seele build JSON (rc={returncode}): {stderr.strip()[-500:]}",
+                attempts=attempt,
+            )
+        result.attempts = attempt
+        stock = payload.get("scheme_c_results", {})
+        if (
+            returncode != (0 if result.status == "ok" else 1)
+            or payload.get("transport_lost")
+            or payload.get("error_code") not in (None, "COMPILER_ERROR")
+            or result.error_kind not in (None, "verdict")
+            or (result.status == "failed" and result.clean is True)
+            or not isinstance(stock, dict)
+            or any(
+                not isinstance(row, dict)
+                or "verifier_fault" in row
+                or row.get("status") == "cancelled"
+                for row in stock.values()
+            )
+            or result.has_infra_fault
+        ):
+            result.status = "failed"
+            result.clean = False
+            result.error_kind = "infra"
+            result.error = result.error or "seele build transport or verifier fault"
+            return result
 
-        if returncode == 0:
-            return SeeleBuildResult(status="ok", attempts=attempt)
-        return SeeleBuildResult(
-            status="failed",
-            error=stderr.strip() or f"seele build failed with exit code {returncode}",
-            attempts=attempt,
-        )
+        if result.status == "ok" and (
+            not result.has_valid_verdict
+            or payload.get("clean", True) is not True
+            or payload.get("error_code")
+            or result.error_messages
+        ):
+            return SeeleBuildResult(
+                status="failed",
+                error_kind="infra",
+                retryable=False,
+                error="incomplete or contradictory seele build verdict",
+                attempts=attempt,
+            )
+
+        if stock:
+            result = _apply_scheme_c_verdicts(result, stock)
+        return result
 
 
 def _extract_endpoint(stdout: str, fallback: str) -> str:
@@ -1183,7 +1755,7 @@ async def _stop_role(env: ShellEnvMixin, role: Literal["manager", "worker"]) -> 
         await env.exec(["seele", role, "stop"])
 
 
-async def _enter_tier1_endpoint(spec: str, stack: AsyncExitStack) -> str:
+async def _enter_tier1_endpoint(spec: str, stack: AsyncExitStack) -> tuple[str, bool]:
     """Resolve Tier-1 endpoint specs including ``@service:<name>`` and ``@<file>``."""
     raw = spec.strip()
     service_name = _parse_service_spec(raw)
@@ -1192,28 +1764,13 @@ async def _enter_tier1_endpoint(spec: str, stack: AsyncExitStack) -> str:
             from hmzprover.seele_service.client import (  # type: ignore[import-not-found]
                 SeeleServiceSession,
             )
-        except ImportError:
-            state_root = Path(
-                os.environ.get("HMZPROVER_SEELE_STATE_DIR")
-                or "~/.local/state/hmzprover/seele-services"
-            ).expanduser()
-            svc_file = state_root / service_name / "service.json"
-            if not svc_file.is_file():
-                raise RuntimeError(
-                    f"Seele service {service_name!r} is not published at {svc_file}"
-                ) from None
-            record = json.loads(svc_file.read_text(encoding="utf-8"))
-            endpoint = str(
-                record.get("endpoint") or record.get("endpoint_url") or ""
-            ).strip()
-            if not endpoint:
-                raise RuntimeError(
-                    f"Seele service {service_name!r} record has no endpoint"
-                ) from None
-            return endpoint
+        except ImportError as exc:
+            raise RuntimeError(
+                "@service requires the authenticated HMZProver bridge and lease"
+            ) from exc
 
         svc_session = await stack.enter_async_context(SeeleServiceSession(service_name))
-        return str(svc_session.endpoint)
+        return str(svc_session.endpoint), True
 
     if raw.startswith("@"):
         ep_path = Path(raw[1:]).expanduser()
@@ -1224,9 +1781,9 @@ async def _enter_tier1_endpoint(spec: str, stack: AsyncExitStack) -> str:
         ]
         if not lines:
             raise ValueError(f"Seele endpoint file is empty: {ep_path}")
-        return lines[0]
+        return lines[0], False
 
-    return raw
+    return raw, False
 
 
 @asynccontextmanager
@@ -1242,6 +1799,7 @@ async def open_seele(
     retry_delay_seconds: float = 0.25,
     exclude_sources: tuple[str, ...] = (),
     exclude_same_problem: str = "",
+    stock_compat: StockCompatMode = "auto",
 ) -> AsyncIterator[SeeleClient]:
     """Bootstrap or connect to Seele using the 4-tier zero-config lifecycle.
 
@@ -1257,7 +1815,9 @@ async def open_seele(
     # Tier 1: Existing cluster (URL, @<file>, or @service:<name> LocalAuthBridge)
     if configured_endpoint:
         async with AsyncExitStack() as stack:
-            resolved_endpoint = await _enter_tier1_endpoint(configured_endpoint, stack)
+            resolved_endpoint, service_backed = await _enter_tier1_endpoint(
+                configured_endpoint, stack
+            )
             yield SeeleClient(
                 workspace,
                 endpoint=resolved_endpoint,
@@ -1267,6 +1827,8 @@ async def open_seele(
                 retry_delay_seconds=retry_delay_seconds,
                 exclude_sources=exclude_sources,
                 exclude_same_problem=exclude_same_problem,
+                stock_compat=stock_compat,
+                service_backed=service_backed,
             )
         return
 
@@ -1282,7 +1844,7 @@ async def open_seele(
             acquired_nodes.append(mgr_node)
 
             endpoint = await _start_manager(
-                mgr_node, fallback_endpoint="tcp://127.0.0.1:7440"
+                mgr_node, fallback_endpoint="tcp://localhost:7440"
             )
 
             worker_nodes: list[Any] = []
@@ -1303,6 +1865,7 @@ async def open_seele(
                 retry_delay_seconds=retry_delay_seconds,
                 exclude_sources=exclude_sources,
                 exclude_same_problem=exclude_same_problem,
+                stock_compat=stock_compat,
             )
         finally:
             for node in reversed(acquired_nodes[1:]):
@@ -1317,7 +1880,7 @@ async def open_seele(
     # Tier 3: Single dedicated SeeleNode
     if seele_env is not None:
         endpoint = await _start_manager(
-            seele_env, fallback_endpoint="tcp://127.0.0.1:7440"
+            seele_env, fallback_endpoint="tcp://localhost:7440"
         )
         await _start_worker(seele_env, endpoint=endpoint)
         try:
@@ -1330,6 +1893,7 @@ async def open_seele(
                 retry_delay_seconds=retry_delay_seconds,
                 exclude_sources=exclude_sources,
                 exclude_same_problem=exclude_same_problem,
+                stock_compat=stock_compat,
             )
         finally:
             await _stop_role(seele_env, "worker")
@@ -1367,6 +1931,7 @@ async def open_seele(
                 retry_delay_seconds=retry_delay_seconds,
                 exclude_sources=exclude_sources,
                 exclude_same_problem=exclude_same_problem,
+                stock_compat=stock_compat,
             )
         finally:
             await _stop_role(scratch_env, "worker")

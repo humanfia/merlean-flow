@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from hmz.flows import ExecResult
 from hmz.sdk.faking import FakeAgentDriver, FakeEnvDriver, run_fake
 
-from _core.research_grade import AnchorMismatchError, GradePolicyError, GradeRecord
+from _core.research_grade import GradeRecord
 from tests.kit import loaded, make_seele_handler
 
 
@@ -273,6 +274,7 @@ async def test_translate_is_explicitly_unproved_and_ungraded() -> None:
     assert res["workflow"] == "translate"
     assert res["grade"] == "UNGRADED"
     assert res["unproved"] is True
+    assert res["target_file"] == "MerLean/Statement.lean"
     assert res["typecheck_passed"] is True
     assert res["vacuity_audit_passed"] is True
 
@@ -366,9 +368,12 @@ async def test_paper_writing_compose_refine_audit_and_inflation_guard() -> None:
     assert audit_res["passed"] is True
 
     # Attempting to inflate SILVER -> GOLD raises GradePolicyError
+    paper = loaded("paper_writing")
+    from _core.research_grade import GradePolicyError
+
     with pytest.raises(GradePolicyError, match="grade inflation"):
         await run_fake(
-            loaded("paper_writing"),
+            paper,
             "Draft manuscript",
             agents={
                 "writer": FakeAgentDriver(
@@ -468,10 +473,22 @@ async def test_prove_multiline_let_theorems_in_lake_project_and_disk_anchor_guar
 
     prover_turns = 0
 
-    def _prover_reply(_prompt: str, **_kw: Any) -> str:
+    workspace = FakeEnvDriver(
+        files={
+            "lakefile.toml": 'name = "direct_summand"\n',
+            "Submission.lean": ds_submission,
+            "Solution.lean": "import Submission\n",
+        },
+        run=make_seele_handler(build_responses=[ds_split_ok]),
+    )
+
+    async def _prover_reply(_prompt: str, **_kw: Any) -> str:
         nonlocal prover_turns
         prover_turns += 1
-        assert "SEELE_ENV: SEELE_ENDPOINT=tcp://127.0.0.1:41999" in _prompt
+        await workspace.write(
+            "Submission.lean", ds_submission.replace("sorry", "trivial").encode()
+        )
+        assert "SEELE_ENV: SEELE_ENDPOINT=tcp://localhost:41999" in _prompt
         assert "ALL_FROZEN_DECLS_IN_FILE:" in _prompt
         return _compile_fix_reply(
             file="Submission.lean",
@@ -487,16 +504,10 @@ async def test_prove_multiline_let_theorems_in_lake_project_and_disk_anchor_guar
             "explorer": FakeAgentDriver(reply=_route_pitch()),
             "auditor": FakeAgentDriver(reply=_audit_verdict(True)),
         },
-        local=FakeEnvDriver(
-            files={
-                "lakefile.toml": 'name = "direct_summand"\n',
-                "Submission.lean": ds_submission,
-            },
-            run=make_seele_handler(build_responses=[ds_split_ok]),
-        ),
+        local=workspace,
         params={
             "target_files": "Submission.lean",
-            "seele_endpoint": "tcp://127.0.0.1:41999",
+            "seele_endpoint": "tcp://localhost:41999",
         },
     )
     assert res["workflow"] == "prove"
@@ -505,7 +516,7 @@ async def test_prove_multiline_let_theorems_in_lake_project_and_disk_anchor_guar
     assert prover_turns == 1
 
     # Tampering with an anchored declaration on disk raises AnchorMismatchError even if report.signature == "".
-    from _core.research_grade import GradeEngine
+    from _core.research_grade import AnchorMismatchError, GradeEngine
     from _workflows.heavy import _extract_anchored_decls, _verify_on_disk_file_anchors
 
     class _StubFilesEnv:
@@ -638,32 +649,46 @@ async def test_heavy_with_target_files_freezes_existing_decls_and_handles_qualif
         },
     ]
 
+    workspace = FakeEnvDriver(
+        files={
+            "lakefile.toml": 'name = "direct_summand"\n',
+            "Submission.lean": ds_submission,
+            "Solution.lean": "import Submission\n",
+        },
+        run=make_seele_handler(build_responses=build_seq),
+    )
+
+    async def solve(prompt: str, **_: Any) -> str:
+        if "FILE: Submission/Helpers.lean" in prompt:
+            await workspace.write(
+                "Submission/Helpers.lean", b"lemma helper_lem : True := trivial\n"
+            )
+            return _compile_fix_reply(file="Submission/Helpers.lean", decl="helper_lem")
+        text = (await workspace.read("Submission.lean")).decode()
+        assert "import Submission.Helpers" in text
+        await workspace.write(
+            "Submission.lean", text.replace("sorry", "trivial").encode()
+        )
+        return _compile_fix_reply(
+            file="Submission.lean",
+            decl="Submission.direct_summand",
+            signature="paraphrased freeform signature in json",
+        )
+
     res = await run_fake(
         loaded("heavy"),
         "Prove both holes in Submission.lean",
         agents={
             "planner": FakeAgentDriver(reply=qualified_spec),
-            "prover": FakeAgentDriver(
-                reply=_compile_fix_reply(
-                    file="Submission.lean",
-                    decl="Submission.direct_summand",
-                    signature="paraphrased freeform signature in json",
-                )
-            ),
+            "prover": FakeAgentDriver(reply=solve),
             "explorer": FakeAgentDriver(reply=_route_pitch()),
             "auditor": FakeAgentDriver(reply=_audit_verdict(True)),
         },
-        local=FakeEnvDriver(
-            files={
-                "lakefile.toml": 'name = "direct_summand"\n',
-                "Submission.lean": ds_submission,
-            },
-            run=make_seele_handler(build_responses=build_seq),
-        ),
+        local=workspace,
         params={
             "angles": "algebraic-identity",
             "target_files": "Submission.lean",
-            "seele_endpoint": "tcp://127.0.0.1:41999",
+            "seele_endpoint": "tcp://localhost:41999",
         },
     )
     assert res["workflow"] == "heavy"
@@ -783,19 +808,19 @@ async def test_concatenated_duplicate_json_and_retry_recovery_for_structured_out
     assert res["grade"] == "GOLD"
     assert res["cone_proved"] is True
     assert res["audits_passed"] is True
-    # 1 Phase-A faithfulness + 4 GOLD audits = 5 auditor turns (0 extra retry turns needed!)
     assert auditor_calls == 5
-    # Explorer failed turn 1 with non-JSON prose and recovered on turn 2 retry
     assert explorer_calls == 2
-    # Pre-existing clean MerLean/Helper.lean verified via Seele without invoking prover; only Main.lean invoked prover
     assert prover_files_seen == ["MerLean/Main.lean"]
 
 
 async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> None:
     import asyncio
 
+    from _workflows.submission import imports, module_name
+
     # 6 pre-existing clean leaf modules + 4 prover leaf modules (including ProperCohomology.lean)
-    # + L_mid depending ONLY on L_fast (must start before L_slow finishes!) + T_main.
+    # + Mid.lean depending ONLY on ProperCohomology.lean (must start before slow leaves finish!)
+    # + Submission.lean root.
     preexisting_names = [
         "Affine",
         "Completion",
@@ -811,10 +836,16 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
         "ProperCohomology",
     ]
     nodes: list[dict[str, Any]] = []
-    initial_files: dict[str, str] = {}
+    initial_files: dict[str, str] = {
+        "lakefile.toml": 'name = "direct_summand"\n',
+        "Submission.lean": "import Mathlib\ntheorem main_ds : True := by sorry\n",
+        "Solution.lean": "import Submission\n",
+    }
+    all_helper_paths: list[str] = []
     for name in preexisting_names:
         decl = f"lem_{name.lower()}"
         path = f"Submission/{name}.lean"
+        all_helper_paths.append(path)
         initial_files[path] = f"import Mathlib\nlemma {decl} : True := trivial\n"
         nodes.append(
             {
@@ -829,17 +860,20 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
         )
     for name in prover_leaf_names:
         decl = f"lem_{name.lower()}"
+        path = f"Submission/{name}.lean"
+        all_helper_paths.append(path)
         nodes.append(
             {
                 "id": f"prv_{name.lower()}",
                 "title": name,
                 "statement": f"lemma {decl} : True",
-                "lean_file": f"Submission/{name}.lean",
+                "lean_file": path,
                 "lean_decl": decl,
                 "node_class": "NOVEL",
                 "deps": [],
             }
         )
+    all_helper_paths.append("Submission/Mid.lean")
     nodes.append(
         {
             "id": "mid_after_proper",
@@ -874,6 +908,88 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
         }
     )
 
+    mixed_search_hits = [
+        {
+            "name": "DirectSummand.cheating_hit",
+            "module": "DirectSummand.Solution",
+            "source": "library",
+            "signature": "theorem direct_summand : True",
+            "score": 0.99,
+        },
+        {
+            "name": "IsRegularRing.helper",
+            "module": "Mathlib.RingTheory.Regular",
+            "source": "mathlib",
+            "signature": "lemma IsRegularRing.helper : True",
+            "score": 0.92,
+        },
+    ]
+
+    workspace: FakeEnvDriver
+
+    async def _lake_run(cmd: Any, _env: Any = None) -> ExecResult:
+        argv = list(cmd.argv) if hasattr(cmd, "argv") else list(cmd)
+        idx = 0
+        if argv and argv[0] == "env":
+            idx = 1
+            while idx < len(argv) and "=" in argv[idx]:
+                idx += 1
+        sub = argv[idx:]
+        if len(sub) >= 3 and sub[0] == "seele" and sub[1] == "manager":
+            return (
+                ExecResult(0, "listening on unix:///seele-test/seele.sock\n", "")
+                if sub[2] == "start"
+                else ExecResult(0, "stopped\n", "")
+            )
+        if len(sub) >= 3 and sub[0] == "seele" and sub[1] == "worker":
+            return ExecResult(0, "ok\n", "")
+        if len(sub) >= 2 and sub[0] == "seele" and sub[1] == "search":
+            return ExecResult(0, json.dumps({"results": mixed_search_hits}), "")
+        if len(sub) >= 2 and sub[0] == "seele" and sub[1] == "build":
+            root_text = (await workspace.read("Submission.lean")).decode()
+            root_imps = imports(root_text)
+            attached = [p for p in all_helper_paths if module_name(p) in root_imps]
+            root_clean = "sorry" not in root_text
+            files = [{"file": p, "status": "ok", "clean": True} for p in attached] + [
+                {"file": "Submission.lean", "status": "ok", "clean": root_clean},
+                {"file": "Solution.lean", "status": "ok", "clean": root_clean},
+                {"file": "Challenge.lean", "status": "failed", "clean": False},
+            ]
+            modules = [
+                {"name": module_name(p), "state": "built", "messages": []}
+                for p in attached
+            ] + [
+                {"name": "Submission", "state": "built", "messages": []},
+                {"name": "Solution", "state": "built", "messages": []},
+                {
+                    "name": "Challenge",
+                    "state": "failed",
+                    "messages": [
+                        {
+                            "file": "Challenge.lean",
+                            "severity": "error",
+                            "text": "declaration uses sorry",
+                        }
+                    ],
+                },
+            ]
+            return ExecResult(
+                1,
+                json.dumps(
+                    {
+                        "status": "failed",
+                        "error_kind": "verdict",
+                        "clean": False,
+                        "modules": modules,
+                        "files": files,
+                    }
+                ),
+                "",
+            )
+        return ExecResult(0, "", "")
+
+    workspace = FakeEnvDriver(files=initial_files, run=_lake_run)
+
     active_provers = 0
     max_concurrent_provers = 0
     event_log: list[str] = []
@@ -884,7 +1000,6 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
         if slow_gate is None:
             slow_gate = asyncio.Event()
         assert "ANTI_SAME_PROBLEM_LEAN_GUARD:" in prompt
-        # Same-problem hit must have been filtered before building SEELE_SEARCH_HITS!
         assert "DirectSummand.cheating_hit" not in prompt
         assert "Mathlib.RingTheory.Regular" in prompt
 
@@ -903,7 +1018,6 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
             if file_path == "Submission/ProperCohomology.lean":
                 await asyncio.sleep(0.01)
             elif file_path == "Submission/Mid.lean":
-                # Proves FIRST_COMPLETED unlocked Mid.lean BEFORE slow leaves finished!
                 slow_gate.set()
             elif file_path in {
                 "Submission/CharacteristicZero.lean",
@@ -911,6 +1025,17 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
                 "Submission/CompletedPlusFlat.lean",
             }:
                 await asyncio.wait_for(slow_gate.wait(), timeout=2.0)
+
+            if file_path == "Submission.lean":
+                cur = (await workspace.read("Submission.lean")).decode()
+                await workspace.write(
+                    "Submission.lean", cur.replace("sorry", "trivial").encode()
+                )
+            else:
+                await workspace.write(
+                    file_path,
+                    f"import Mathlib\nlemma {decl} : True := trivial\n".encode(),
+                )
             return _compile_fix_reply(
                 file=file_path,
                 decl=decl,
@@ -919,23 +1044,6 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
         finally:
             event_log.append(f"done:{file_path}")
             active_provers -= 1
-
-    mixed_search_hits = [
-        {
-            "name": "DirectSummand.cheating_hit",
-            "module": "DirectSummand.Solution",
-            "source": "library",
-            "signature": "theorem direct_summand : True",
-            "score": 0.99,
-        },
-        {
-            "name": "IsRegularRing.helper",
-            "module": "Mathlib.RingTheory.Regular",
-            "source": "mathlib",
-            "signature": "lemma IsRegularRing.helper : True",
-            "score": 0.92,
-        },
-    ]
 
     res = await run_fake(
         loaded("heavy"),
@@ -946,10 +1054,7 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
             "explorer": FakeAgentDriver(reply=_route_pitch()),
             "auditor": FakeAgentDriver(reply=_audit_verdict(True)),
         },
-        local=FakeEnvDriver(
-            files=initial_files,
-            run=make_seele_handler(search_hits=mixed_search_hits),
-        ),
+        local=workspace,
         params={
             "angles": "algebraic-identity",
             "max_parallel_nodes": 8,
@@ -960,12 +1065,9 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
     assert res["workflow"] == "heavy"
     assert res["grade"] == "GOLD"
     assert res["cone_proved"] is True
-    # All 4 prover leaves ran concurrently (ProperCohomology was NOT starved behind 3 slow nodes)
     assert max_concurrent_provers >= 4
-    # Mid.lean started BEFORE slow leaves completed (no wave-barrier head-of-line blocking)
     assert event_log.index("start:Submission/Mid.lean") < event_log.index(
         "done:Submission/CharacteristicZero.lean"
     )
-    # None of the 6 pre-existing clean files consumed a prover turn
     for pre in preexisting_names:
         assert f"start:Submission/{pre}.lean" not in event_log

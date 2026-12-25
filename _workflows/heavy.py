@@ -8,17 +8,25 @@ import re
 from contextlib import AsyncExitStack
 from typing import Any
 
-from hmz.flows import Agent, EnvFileNotFound, FilesEnvMixin, FlowContext, ShellEnvMixin
+from hmz.flows import (
+    Agent,
+    EnvFileNotFound,
+    FilesEnvMixin,
+    FlowContext,
+    OutputSchemaError,
+    ShellEnvMixin,
+)
 
 from _core.plan_store import PlanNode, PlanStore
 from _core.research_grade import (
     AnchorMismatchError,
     GradeEngine,
+    GradeLevel,
     GradeRecord,
     WorkflowKind,
     normalize_signature,
 )
-from _seele.runtime import SeeleClient
+from _seele.runtime import SeeleBuildResult, SeeleClient, SeeleSearchResult
 from _workflows.schemas import (
     AuditVerdict,
     CompileFixReport,
@@ -26,6 +34,15 @@ from _workflows.schemas import (
     FormalizationSpec,
     RoutePitch,
     run_structured,
+)
+from _workflows.submission import (
+    ROOT,
+    SubmissionError,
+    mask_lean,
+    module_name,
+    preflight,
+    verify_ds_types,
+    wire_submission,
 )
 
 PLAN_STORE_PATH = ".merlean/plan_store.json"
@@ -47,32 +64,7 @@ _SORRY_TOKEN_RE = re.compile(r"\b(?:sorry|admit)\b")
 
 def _strip_lean_comments(source: str) -> str:
     """Strip ``/- ... -/`` block comments and ``-- ...`` line comments preserving newlines."""
-    out: list[str] = []
-    i = 0
-    n = len(source)
-    depth = 0
-    while i < n:
-        if source.startswith("/-", i):
-            depth += 1
-            out.append("  ")
-            i += 2
-            continue
-        if depth > 0:
-            if source.startswith("-/", i):
-                depth -= 1
-                out.append("  ")
-                i += 2
-            else:
-                out.append("\n" if source[i] == "\n" else " ")
-                i += 1
-            continue
-        if source.startswith("--", i):
-            while i < n and source[i] != "\n":
-                i += 1
-            continue
-        out.append(source[i])
-        i += 1
-    return "".join(out)
+    return mask_lean(source, strings=False)
 
 
 def _split_decl_header(chunk: str) -> str | None:
@@ -148,13 +140,20 @@ async def _cold_audit(
     env: Any,
 ) -> AuditVerdict:
     session = await auditor.spawn()
-    verdict = await run_structured(
-        auditor,
-        f"AUDIT LENS: {lens}\n\n{prompt}",
-        session=session,
-        env=env,
-        output_schema=AuditVerdict,
-    )
+    try:
+        verdict = await run_structured(
+            auditor,
+            f"AUDIT LENS: {lens}\n\n{prompt}",
+            session=session,
+            env=env,
+            output_schema=AuditVerdict,
+        )
+    except OutputSchemaError:
+        return AuditVerdict(
+            lens=lens,
+            passed=False,
+            summary=f"{lens} audit returned no valid verdict after retry",
+        )
     return verdict.model_copy(update={"lens": lens})
 
 
@@ -175,6 +174,8 @@ async def _verify_on_disk_file_anchors(
     try:
         raw = (await workspace.read(lean_file)).decode("utf-8")
     except EnvFileNotFound:
+        if require_present:
+            raise AnchorMismatchError(f"frozen file missing: {lean_file}") from None
         return set()
     disk_decls = dict(_extract_anchored_decls(raw))
     verified: set[str] = set()
@@ -194,6 +195,61 @@ async def _verify_on_disk_file_anchors(
     return verified
 
 
+async def _build_node(
+    node: PlanNode,
+    workspace: FilesEnvMixin,
+    seele: SeeleClient,
+    plan_store: PlanStore,
+    file_locks: dict[str, asyncio.Lock],
+) -> SeeleBuildResult:
+    """Bind split receipts to the actual import closure, including unplanned helpers.
+
+    The caller owns the node's file lock. Helpers briefly take the root lock
+    too, never the reverse. Separate helper builds can proceed concurrently.
+    """
+    path = node.lean_file
+    if path != ROOT and not path.startswith("Submission/"):
+        return await seele.build(path)
+    try:
+        if path == ROOT:
+            closure = await wire_submission(workspace, plan_store, node)
+        else:
+            async with file_locks.setdefault(ROOT, asyncio.Lock()):
+                closure = await wire_submission(workspace, plan_store, node)
+        watched = set(closure) | {path}
+        if path == ROOT:
+            watched.add("Solution.lean")
+        snapshot = {f: await workspace.read(f) for f in sorted(watched)}
+        source = snapshot[path].decode()
+        preflight(path, source)
+        if not _decl_exists_in_source(source, node.lean_decl):
+            raise SubmissionError(f"missing declaration {node.lean_decl} in {path}")
+        result = await seele.build(path, required_paths=tuple(closure))
+        for f, data in snapshot.items():
+            if await workspace.read(f) != data:
+                raise SubmissionError(f"{f} changed during build, recheck required")
+        return result
+    except (SubmissionError, EnvFileNotFound) as exc:
+        return SeeleBuildResult(status="failed", error=str(exc), error_kind="verdict")
+
+
+def _search_context(result: SeeleSearchResult) -> list[dict[str, str]]:
+    """Pre-inject only bounded Mathlib signatures, never previous submissions."""
+    return [
+        {"module": h.module, "name": h.name, "signature": h.signature[:200]}
+        for h in result.hits
+        if h.source == "mathlib"
+        and h.module.split(".")[0] in {"Mathlib", "Init", "Std"}
+    ][:8]
+
+
+def _diagnostics(build: SeeleBuildResult) -> list[str]:
+    return ([build.error] if build.error else []) + [
+        f"{m.severity} {m.file}:{m.line}:{m.column}: {m.text}"
+        for m in build.all_messages[:30]
+    ] or ["seele build failed"]
+
+
 async def _prove_node_with_fence(
     node: PlanNode,
     *,
@@ -211,6 +267,8 @@ async def _prove_node_with_fence(
     require_disk_anchors: bool = False,
 ) -> bool:
     """Compile-fix a single READY node with per-file write fencing and Seele verification."""
+    if node.lean_file.startswith("Submission/"):
+        module_name(node.lean_file)
     lock = file_locks.setdefault(node.lean_file, asyncio.Lock())
     async with lock:
         async with AsyncExitStack() as init_stack:
@@ -238,7 +296,9 @@ async def _prove_node_with_fence(
                     require_present=require_disk_anchors,
                     state_lock=state_lock,
                 )
-                pre_build = await seele.build(node.lean_file)
+                pre_build = await _build_node(
+                    node, workspace, seele, plan_store, file_locks
+                )
                 async with AsyncExitStack() as pre_stack:
                     if state_lock is not None:
                         await pre_stack.enter_async_context(state_lock)
@@ -253,22 +313,29 @@ async def _prove_node_with_fence(
                         plan_store.mark_proved(node.id, proof_hash=proof_hash)
                         await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
                         return True
-                last_diagnostics = [
-                    f"{m.severity} {m.file}:{m.line}:{m.column}: {m.text}"
-                    for m in pre_build.all_messages
-                ] or ([pre_build.error] if pre_build.error else ["seele build failed"])
+                last_diagnostics = _diagnostics(pre_build)
+            elif node.lean_file == ROOT:
+                # The prover must see child names even when the starter has holes.
+                try:
+                    await wire_submission(workspace, plan_store, node)
+                except SubmissionError as exc:
+                    last_diagnostics = [str(exc)]
 
         async with AsyncExitStack() as sem_stack:
             if prover_sem is not None:
                 await sem_stack.enter_async_context(prover_sem)
 
             search_res = await seele.search(
-                f"{node.lean_decl} {node.statement}", top_k=8
+                f"{node.lean_decl} {node.statement}", top_k=8, timeout=5
             )
             async with AsyncExitStack() as read_stack:
                 if state_lock is not None:
                     await read_stack.enter_async_context(state_lock)
                 plan_hits = plan_store.search(node.statement, limit=5)
+                dep_context = [
+                    (n.lean_decl, n.lean_file)
+                    for n in (plan_store.get_node(d) for d in node.deps)
+                ]
                 file_anchors = [
                     a.signature
                     for a in grade_engine.anchors.values()
@@ -276,6 +343,7 @@ async def _prove_node_with_fence(
                 ]
             seele_env_str = seele.shell_env_assignment()
             guard_notice = seele.anti_copy_prompt_notice()
+            scout_hint = ""
 
             for attempt in range(1, max(1, max_attempts) + 1):
                 session = await prover.spawn()
@@ -285,13 +353,21 @@ async def _prove_node_with_fence(
                     f"DECL: {node.lean_decl}\n"
                     f"STATEMENT: {node.statement}\n"
                     f"DEPS: {node.deps}\n"
+                    f"PROVED_DEPENDENCIES: {dep_context}\n"
+                    f"NODE_CLASS: {node.node_class}\n"
+                    f"EXPLORER_HINT: {scout_hint}\n"
                     f"SEELE_ENV: {seele_env_str}\n"
                     f"{guard_notice}"
                     f"AXIOM_POLICY: strict (0 sorry across {node.lean_file}, standard axioms only)\n"
                     f"PLAN_GRAPH_CONTEXT: {plan_hits}\n"
-                    f"SEELE_SEARCH_HITS: {[h.model_dump() for h in search_res.hits]}\n"
+                    f"SEELE_SEARCH_HITS: {_search_context(search_res)}\n"
                 )
-                if len(file_anchors) > 1:
+                if node.lean_file == ROOT:
+                    prompt += (
+                        "Assemble every remaining hole in this file from the proved dependencies. "
+                        "Keep all frozen declarations. Solution.lean is protected.\n"
+                    )
+                if file_anchors:
                     prompt += (
                         "ALL_FROZEN_DECLS_IN_FILE:\n"
                         + "\n".join(f"- {sig}" for sig in file_anchors)
@@ -330,7 +406,9 @@ async def _prove_node_with_fence(
                             await anchor_stack.enter_async_context(state_lock)
                         grade_engine.verify_anchor(target_decl, report.signature)
 
-                build_res = await seele.build(node.lean_file)
+                build_res = await _build_node(
+                    node, workspace, seele, plan_store, file_locks
+                )
                 async with AsyncExitStack() as ev_stack:
                     if state_lock is not None:
                         await ev_stack.enter_async_context(state_lock)
@@ -346,10 +424,7 @@ async def _prove_node_with_fence(
                         await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
                         return True
 
-                last_diagnostics = [
-                    f"{m.severity} {m.file}:{m.line}:{m.column}: {m.text}"
-                    for m in build_res.all_messages
-                ] or ([build_res.error] if build_res.error else ["seele build failed"])
+                last_diagnostics = _diagnostics(build_res)
 
                 # Consult read-only explorer scout when stuck before final retry.
                 if explorer is not None and attempt == max_attempts - 1:
@@ -365,6 +440,7 @@ async def _prove_node_with_fence(
                         env=workspace,
                         output_schema=ExploreReport,
                     )
+                    scout_hint = exp_report.answer[:2000]
                     async with AsyncExitStack() as note_stack:
                         if state_lock is not None:
                             await note_stack.enter_async_context(state_lock)
@@ -398,7 +474,7 @@ async def _drive_ready_dag(
     grade_engine: GradeEngine,
     max_parallel_nodes: int = 8,
     max_compile_attempts: int = 6,
-    max_rounds: int = 12,
+    max_rounds: int | None = None,
     route_id: str | None = None,
     target_decl: str | None = None,
     require_disk_anchors: bool = False,
@@ -408,44 +484,55 @@ async def _drive_ready_dag(
     state_lock = asyncio.Lock()
     prover_sem = asyncio.Semaphore(max(1, max_parallel_nodes))
 
-    for _ in range(max(1, max_rounds)):
-        if plan_store.is_cone_proved(target_id):
-            if not any(
-                e.kind == "seele_build" and e.passed for e in grade_engine.evidence
-            ):
-                target_node = plan_store.get_node(target_id)
-                if target_node.lean_file:
-                    await _verify_on_disk_file_anchors(
-                        target_node.lean_file,
-                        workspace=workspace,
-                        grade_engine=grade_engine,
-                        state_lock=state_lock,
-                    )
-                    build_res = await seele.build(target_node.lean_file)
-                    ev = grade_engine.verify_seele_evidence(
-                        build_res,
-                        summary=f"resumed cone target={target_id} file={target_node.lean_file}",
-                    )
-                    if not ev.passed:
-                        return False
-            return True
+    cone = set(plan_store.dependency_cone(target_id))
+    # A crash may have persisted a sibling in progress. No old task owns it now.
+    for nid in cone:
+        if nid in plan_store.nodes and plan_store.get_node(nid).status == "IN_PROGRESS":
+            plan_store.get_node(nid).status = "PENDING"
 
-        dispatched_in_pass: set[str] = set()
-        in_flight: dict[asyncio.Task[bool], str] = {}
+    if plan_store.is_cone_proved(target_id):
+        target_node = plan_store.get_node(target_id)
+        if not target_node.lean_file:
+            return True
+        await _verify_on_disk_file_anchors(
+            target_node.lean_file,
+            workspace=workspace,
+            grade_engine=grade_engine,
+            require_present=require_disk_anchors,
+            state_lock=state_lock,
+        )
+        build = await _build_node(target_node, workspace, seele, plan_store, file_locks)
+        if grade_engine.verify_seele_evidence(
+            build, summary=f"resumed target={target_id}"
+        ).passed:
+            return True
+        plan_store.mark_failed(
+            target_id,
+            reason="resumed target failed revalidation",
+            diagnostics=_diagnostics(build),
+        )
+
+    attempted: set[str] = set()
+    in_flight: dict[asyncio.Task[bool], str] = {}
+    max_passes = max(1, len(cone) if max_rounds is None else max_rounds)
+
+    for _ in range(max_passes):
         any_proved_in_pass = False
 
         async def _enqueue_ready(
-            dispatched: set[str] = dispatched_in_pass,
+            seen: set[str] = attempted,
             running: dict[asyncio.Task[bool], str] = in_flight,
         ) -> None:
             async with state_lock:
                 candidates = [
                     n
                     for n in plan_store.ready_nodes(route_id=route_id)
-                    if n.id not in dispatched
+                    if n.id in cone and n.id not in seen
                 ]
+                # Long proofs start first while preexisting leaves fast-path immediately.
+                candidates.sort(key=lambda n: n.node_class not in ("CITED", "NOVEL"))
                 for cand in candidates:
-                    dispatched.add(cand.id)
+                    seen.add(cand.id)
                     plan_store.mark_in_progress(cand.id)
                     task = asyncio.create_task(
                         _prove_node_with_fence(
@@ -496,9 +583,7 @@ async def _drive_ready_dag(
 
         async with state_lock:
             await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
-        if plan_store.is_cone_proved(target_id):
-            return True
-        if not any_proved_in_pass:
+        if plan_store.is_cone_proved(target_id) or not any_proved_in_pass:
             break
 
     return plan_store.is_cone_proved(target_id)
@@ -582,7 +667,7 @@ async def run_auto_research(
         try:
             raw = (await workspace.read(file_path)).decode("utf-8")
         except EnvFileNotFound:
-            continue
+            raise AnchorMismatchError(f"missing starter target {file_path}") from None
         for decl_name, sig in _extract_anchored_decls(raw):
             grade_engine.freeze_anchor(
                 decl_name=decl_name,
@@ -590,6 +675,15 @@ async def run_auto_research(
                 signature=sig,
             )
             existing_target_decls.append((file_path, decl_name, sig))
+
+    if existing_target_decls and state is not None:
+        # Keep the initial face across resume, even if the disk has changed.
+        frozen = {a.decl_name: a.signature_hash for a in grade_engine.anchors.values()}
+        if "starter_hashes" in state:
+            if any(frozen.get(k) != v for k, v in state["starter_hashes"].items()):
+                raise AnchorMismatchError("starter declarations changed since Phase A")
+        else:
+            state["starter_hashes"] = frozen
 
     # Phase A: Faithful formalization & target freeze (resumable)
     if state is not None and "formalization" in state:
@@ -612,6 +706,15 @@ async def run_auto_research(
                 "Do NOT modify frozen starter signatures or protected benchmark files. "
                 "Keep target_file pointing to the existing target file and decompose helper "
                 "lemmas so closing the DAG resolves all sorry obligations in EXISTING_TARGET_FILES.\n\n"
+            )
+        if ROOT in target_files:
+            planner_prompt += (
+                "Plan the whole Submission.lean proof under a single target. Use only plain "
+                "Submission/Name.lean files for helpers and list all dependency IDs. "
+                "Use qualified Submission declarations, single-line child types in the frozen "
+                "Mathlib and ChallengeDeps context, and no LeanPool imports. "
+                "Classify ROUTINE, COMPUTATION, NOVEL or CITED. Cite sources for CITED steps. "
+                "The flow will import child modules before project builds.\n"
             )
         planner_prompt += (
             "Produce the exact Lean 4 target signature, any public conditions, "
@@ -665,6 +768,27 @@ async def run_auto_research(
                 node_class="TARGET",
                 deps=[n.id for n in spec.nodes if n.id != spec.target_id],
             )
+        await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
+
+    if ROOT in target_files:
+        if (
+            spec.target_file != ROOT
+            or plan_store.get_node(spec.target_id).lean_file != ROOT
+        ):
+            raise AnchorMismatchError("the target must stay in Submission.lean")
+        for item in spec.nodes:
+            stored = plan_store.get_node(item.id)
+            if (stored.statement, stored.lean_decl, stored.lean_file, stored.deps) != (
+                item.statement,
+                item.lean_decl,
+                item.lean_file,
+                list(dict.fromkeys(item.deps)),
+            ):
+                raise AnchorMismatchError(f"plan drift for {item.id}")
+            if item.lean_file != ROOT:
+                module_name(item.lean_file)
+        if {"direct_summand", "derived_direct_summand"} <= grade_engine.anchors.keys():
+            verify_ds_types(plan_store)
         await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
 
     # Phase A cold-start faithfulness check (resumable)
@@ -746,7 +870,12 @@ async def run_auto_research(
                 grade_engine=grade_engine,
                 require_present=True,
             )
-            build_res = await seele.build(file_path)
+            target_node = plan_store.get_node(spec.target_id)
+            build_res = (
+                await _build_node(target_node, workspace, seele, plan_store, {})
+                if file_path == target_node.lean_file
+                else await seele.build(file_path)
+            )
             ev = grade_engine.verify_seele_evidence(
                 build_res,
                 summary=f"heavy target_file={file_path}",
@@ -765,14 +894,19 @@ async def run_auto_research(
         include_decomposition=True,
     )
 
-    merged_conditions = list(dict.fromkeys([*spec.conditions, *audit_conditions]))
-    final_grade = (
-        "GOLD" if (cone_proved and audits_passed and faith_verdict.passed) else "SILVER"
+    merged_conditions = list(
+        dict.fromkeys(
+            [*spec.conditions, *faith_verdict.conditions_detected, *audit_conditions]
+        )
     )
-    if final_grade == "SILVER" and not any(
-        e.kind == "seele_build" and e.passed for e in grade_engine.evidence
-    ):
-        final_grade = "BRONZE" if audits_passed else "UNGRADED"
+    # Helper builds can pass while the target is still open. Require target
+    # closure for a Lean certificate and a real skeptic pass for every grade.
+    final_grade: GradeLevel = "UNGRADED"
+    if grade_engine.has_passing_evidence("skeptic_audit"):
+        if cone_proved and grade_engine.has_passing_evidence("seele_build"):
+            final_grade = "GOLD" if audits_passed and faith_verdict.passed else "SILVER"
+        elif audits_passed:
+            final_grade = "BRONZE"
 
     record: GradeRecord = grade_engine.record_grade(
         target_id=spec.target_id,
@@ -975,7 +1109,13 @@ async def run_prove(
                 require_present=True,
                 state_lock=state_lock,
             )
-            build_res = await seele.build(file_path)
+            async with state_lock:
+                resumed_node = next(
+                    n for n in plan_store.nodes.values() if n.lean_file == file_path
+                )
+            build_res = await _build_node(
+                resumed_node, workspace, seele, plan_store, file_locks
+            )
             async with state_lock:
                 ev = grade_engine.verify_seele_evidence(
                     build_res, summary=f"resumed file={file_path}"
@@ -1032,7 +1172,11 @@ async def run_prove(
         return file_proved
 
     file_results = await asyncio.gather(*(_prove_one_file(fp) for fp in anchored_files))
-    all_proved = all(file_results)
+    all_proved = (
+        bool(anchored_files)
+        and len(anchored_files) == len(target_files)
+        and all(file_results)
+    )
 
     target_id = next(iter(plan_store.nodes)) if plan_store.nodes else "prove:empty"
     audits_passed, audit_conditions = await _run_gold_audits(
@@ -1096,7 +1240,7 @@ async def run_translate(
         if state is not None:
             state["translated_spec"] = spec.model_dump()
 
-    lean_target = spec.target_file or output_file
+    lean_target = output_file
     grade_engine.freeze_anchor(
         decl_name=spec.target_decl,
         lean_file=lean_target,

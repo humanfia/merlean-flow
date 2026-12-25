@@ -49,7 +49,7 @@ from hmz.flows import (
 )
 from pydantic import Field, field_validator
 
-from _seele.runtime import open_seele
+from _seele.runtime import StockCompatMode, open_seele
 from _workflows.heavy import (
     DEFAULT_HEAVY_ANGLES,
     run_auto_research,
@@ -355,6 +355,11 @@ class _SeeleParams(FlowParams):
         description="Optional problem identifier whose same-problem Lean hits are filtered from seele search.",
         json_schema_extra={"section": "Seele"},
     )
+    stock_compat: StockCompatMode = Field(
+        default="auto",
+        description="Stock Lean compatibility check mode ('auto' enables scheme_c_v3 on @service bridges, 'scheme_c_v3', or 'off').",
+        json_schema_extra={"section": "Seele"},
+    )
     deny_paths: tuple[str, ...] = Field(
         default=(),
         description="Optional sibling host directories denied in agent permissions while keeping WebSearch ON.",
@@ -568,6 +573,7 @@ async def lite(
             max_infra_retries=params.max_infra_retries,
             exclude_sources=params.exclude_sources,
             exclude_same_problem=params.exclude_same_problem,
+            stock_compat=params.stock_compat,
         ) as seele:
             return await run_lite(
                 task,
@@ -632,6 +638,7 @@ async def heavy(
         max_infra_retries=params.max_infra_retries,
         exclude_sources=params.exclude_sources,
         exclude_same_problem=params.exclude_same_problem,
+        stock_compat=params.stock_compat,
     ) as seele:
         return await run_auto_research(
             task,
@@ -682,6 +689,7 @@ async def formalize(
         max_infra_retries=params.max_infra_retries,
         exclude_sources=params.exclude_sources,
         exclude_same_problem=params.exclude_same_problem,
+        stock_compat=params.stock_compat,
     ) as seele:
         return await run_formalize(
             task,
@@ -728,6 +736,7 @@ async def prove(
         max_infra_retries=params.max_infra_retries,
         exclude_sources=params.exclude_sources,
         exclude_same_problem=params.exclude_same_problem,
+        stock_compat=params.stock_compat,
     ) as seele:
         return await run_prove(
             task,
@@ -773,6 +782,7 @@ async def translate(
         max_infra_retries=params.max_infra_retries,
         exclude_sources=params.exclude_sources,
         exclude_same_problem=params.exclude_same_problem,
+        stock_compat=params.stock_compat,
     ) as seele:
         return await run_translate(
             task,

@@ -208,6 +208,9 @@ class GradeEngine:
         if build_result.status != "ok":
             passed = False
             reasons.append(build_result.error or "seele build status != ok")
+        elif not build_result.has_valid_verdict:
+            passed = False
+            reasons.append("incomplete or contradictory Seele result")
         if build_result.has_infra_fault:
             passed = False
             reasons.append("seele build reported infra fault")
@@ -324,8 +327,12 @@ class GradeEngine:
         record.record_hash = record.compute_hash()
         return record
 
+    def has_passing_evidence(self, kind: EvidenceKind) -> bool:
+        """Use the same evidence test for grade selection and strict validation."""
+        return any(e.kind == kind and e.passed for e in self._evidence)
+
     def _require_passing(self, kind: EvidenceKind, grade: GradeLevel) -> None:
-        if not any(e.kind == kind and e.passed for e in self._evidence):
+        if not self.has_passing_evidence(kind):
             raise GradePolicyError(
                 f"{grade} grade requires at least one passing {kind!r} evidence record"
             )

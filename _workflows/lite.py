@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from typing import Any
 
-from hmz.flows import Agent, FilesEnvMixin, FlowContext, ShellEnvMixin
+from hmz.flows import (
+    Agent,
+    FilesEnvMixin,
+    FlowContext,
+    OutputSchemaError,
+    ShellEnvMixin,
+)
 
 from _core.plan_store import PlanStore
 from _core.research_grade import GradeEngine, GradeLevel, GradeRecord
@@ -28,6 +36,10 @@ GRADE_RECORD_PATH = ".merlean/grade_record.json"
 NL_PROOF_PATH = ".merlean/lite_proof.md"
 
 
+def _audit_subject(task: str, proof: str) -> str:
+    return hashlib.sha256(json.dumps([task, proof]).encode()).hexdigest()
+
+
 async def _cold_audit(
     auditor: Agent,
     prompt: str,
@@ -35,13 +47,20 @@ async def _cold_audit(
     env: Any,
 ) -> AuditVerdict:
     session = await auditor.spawn()
-    return await run_structured(
-        auditor,
-        prompt,
-        session=session,
-        env=env,
-        output_schema=AuditVerdict,
-    )
+    try:
+        return await run_structured(
+            auditor,
+            prompt,
+            session=session,
+            env=env,
+            output_schema=AuditVerdict,
+        )
+    except OutputSchemaError:
+        return AuditVerdict(
+            lens="skeptic",
+            passed=False,
+            summary="skeptic audit returned no valid verdict after retry",
+        )
 
 
 async def run_lite(
@@ -114,11 +133,7 @@ async def run_lite(
     nl_proof = (
         str(state["nl_proof"]) if state is not None and "nl_proof" in state else ""
     )
-    skeptic_passed = (
-        bool(state["skeptic_passed"])
-        if state is not None and "skeptic_passed" in state
-        else False
-    )
+    skeptic_passed = False
     prior_objections: list[str] = (
         list(state["prior_objections"])
         if state is not None and "prior_objections" in state
@@ -128,11 +143,24 @@ async def run_lite(
         list(state["conditions"]) if state is not None and "conditions" in state else []
     )
 
-    if skeptic_passed:
+    # A legacy status flag alone is not an audit. Reuse the actual verdict
+    # only for the task and proof it covered, otherwise continue the debate.
+    if (
+        nl_proof
+        and state is not None
+        and "skeptic_audit" in state
+        and state["skeptic_audit"]["subject"] == _audit_subject(task, nl_proof)
+    ):
+        verdict = AuditVerdict.model_validate(
+            state["skeptic_audit"]["verdict"], strict=True
+        )
+        skeptic_passed = verdict.passed
+        conditions = list(dict.fromkeys([*conditions, *verdict.conditions_detected]))
         grade_engine.record_audit_evidence(
             kind="skeptic_audit",
-            passed=True,
-            summary="resumed skeptic-cleared NL proof",
+            passed=verdict.passed,
+            summary=verdict.summary or f"skeptic round {start_round}",
+            payload=verdict.model_dump(),
         )
 
     for round_idx in range(start_round, max(1, max_debate_rounds)):
@@ -174,7 +202,10 @@ async def run_lite(
         if state is not None:
             state["debate_round"] = round_idx + 1
             state["nl_proof"] = nl_proof
-            state["skeptic_passed"] = skeptic_passed
+            state["skeptic_audit"] = {
+                "subject": _audit_subject(task, nl_proof),
+                "verdict": verdict.model_dump(),
+            }
             state["prior_objections"] = prior_objections
             state["conditions"] = conditions
 

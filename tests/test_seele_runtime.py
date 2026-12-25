@@ -1,4 +1,4 @@
-"""Tests for the 4-tier zero-config Seele runtime and SeeleClient CLI protocol."""
+"""Tests for the 4-tier zero-config Seele runtime, CLI protocol, and Scheme C Stock Lean check."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ class _StubPool:
         node = _StubShellEnv(
             lambda argv, i=idx: ExecResult(
                 0,
-                f"listening on tcp://10.0.0.{i + 1}:7440\n"
+                f"listening on tcp://worker-{i + 1}:7440\n"
                 if "manager" in argv and "start" in argv
                 else "ok\n",
                 "",
@@ -132,7 +132,7 @@ async def test_seele_client_handles_built_cached_failed_and_infra_retry() -> Non
     env = _StubShellEnv(_handler)
     client = SeeleClient(
         env,
-        endpoint="unix:///tmp/seele.sock",
+        endpoint="unix:///seele.sock",
         account="proj-1",
         max_infra_retries=3,
         retry_delay_seconds=0.0,
@@ -143,7 +143,7 @@ async def test_seele_client_handles_built_cached_failed_and_infra_retry() -> Non
     assert ok_res.attempts == 2
     assert ok_res.is_clean_kernel_proof is True
     assert [m.state for m in ok_res.modules] == ["cached", "built"]
-    assert "SEELE_ENDPOINT=unix:///tmp/seele.sock" in env.commands[0]
+    assert "SEELE_ENDPOINT=unix:///seele.sock" in env.commands[0]
     assert "SEELE_ACCOUNT=proj-1" in env.commands[0]
     assert "--force" in env.commands[0]
 
@@ -164,9 +164,10 @@ async def test_open_seele_all_four_tiers(monkeypatch: Any) -> None:
 
     # Tier 1: Existing endpoint
     ws1 = _StubShellEnv(lambda argv: ExecResult(0, "", ""))
-    async with open_seele(ws1, seele_endpoint="tcp://127.0.0.1:9000") as c1:
+    async with open_seele(ws1, seele_endpoint="tcp://localhost:9000") as c1:
         assert c1.tier == "existing"
-        assert c1.endpoint == "tcp://127.0.0.1:9000"
+        assert c1.endpoint == "tcp://localhost:9000"
+        assert c1.effective_stock_compat == "off"
     assert ws1.commands == []
 
     # Tier 2: Multi-node EnvPool (1 manager + 2 workers)
@@ -174,7 +175,7 @@ async def test_open_seele_all_four_tiers(monkeypatch: Any) -> None:
     pool = _StubPool()
     async with open_seele(ws2, seele_pool=pool, seele_workers=2) as c2:
         assert c2.tier == "pool"
-        assert c2.endpoint == "tcp://10.0.0.1:7440"
+        assert c2.endpoint == "tcp://worker-1:7440"
         assert len(pool.nodes) == 3
     assert pool.released == 3
     assert any("stop" in cmd for cmd in pool.nodes[0].commands)
@@ -184,7 +185,7 @@ async def test_open_seele_all_four_tiers(monkeypatch: Any) -> None:
     node = _StubShellEnv(
         lambda argv: ExecResult(
             0,
-            "listening on tcp://10.0.0.9:7440\n"
+            "listening on tcp://worker-9:7440\n"
             if "manager" in argv and "start" in argv
             else "ok\n",
             "",
@@ -192,7 +193,7 @@ async def test_open_seele_all_four_tiers(monkeypatch: Any) -> None:
     )
     async with open_seele(ws3, seele_env=node) as c3:
         assert c3.tier == "node"
-        assert c3.endpoint == "tcp://10.0.0.9:7440"
+        assert c3.endpoint == "tcp://worker-9:7440"
     assert any(cmd[:3] == ["seele", "manager", "start"] for cmd in node.commands)
     assert any(cmd[:3] == ["seele", "worker", "start"] for cmd in node.commands)
     assert any(cmd[:3] == ["seele", "manager", "stop"] for cmd in node.commands)
@@ -255,7 +256,7 @@ async def test_seele_search_parses_real_query_result_openrpc_payload() -> None:
     env = _StubShellEnv(
         lambda argv: ExecResult(0, json.dumps(query_results_payload), "")
     )
-    client = SeeleClient(env, endpoint="tcp://127.0.0.1:29500")
+    client = SeeleClient(env, endpoint="tcp://localhost:29500")
     res = await client.search("IsRegularRing direct summand", top_k=5)
     assert res.error is None
     assert len(res.hits) == 2
@@ -297,18 +298,19 @@ async def test_open_seele_resolves_service_spec_and_endpoint_file(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     ep_file = tmp_path / "bridge.endpoint"
-    ep_file.write_text("tcp://127.0.0.1:38123\n", encoding="utf-8")
+    ep_file.write_text("tcp://localhost:38123\n", encoding="utf-8")
     ws = _StubShellEnv(lambda argv: ExecResult(0, "", ""))
     async with open_seele(ws, seele_endpoint=f"@{ep_file}") as c_file:
         assert c_file.tier == "existing"
-        assert c_file.endpoint == "tcp://127.0.0.1:38123"
+        assert c_file.endpoint == "tcp://localhost:38123"
+        assert c_file.effective_stock_compat == "off"
 
     events: list[str] = []
 
     class _FakeServiceSession:
         def __init__(self, name: str) -> None:
             self.name = name
-            self.endpoint = "tcp://127.0.0.1:41999"
+            self.endpoint = "tcp://localhost:41999"
 
         async def __aenter__(self) -> _FakeServiceSession:
             events.append(f"enter:{self.name}")
@@ -327,7 +329,8 @@ async def test_open_seele_resolves_service_spec_and_endpoint_file(
 
     async with open_seele(ws, seele_endpoint="@service:ds-flows") as c_svc:
         assert c_svc.tier == "existing"
-        assert c_svc.endpoint == "tcp://127.0.0.1:41999"
+        assert c_svc.endpoint == "tcp://localhost:41999"
+        assert c_svc.effective_stock_compat == "scheme_c_v3"
         assert events == ["enter:ds-flows"]
     assert events == ["enter:ds-flows", "exit:ds-flows"]
 
@@ -410,7 +413,7 @@ async def test_lake_project_build_scopes_submission_and_ignores_challenge_sorry(
         return ExecResult(1, json.dumps(payload), "")
 
     env = _LakeStubEnv(_handler)
-    client = SeeleClient(env, endpoint="tcp://127.0.0.1:41999")
+    client = SeeleClient(env, endpoint="tcp://localhost:41999")
 
     fail_res = await client.build("Submission.lean")
     assert env.commands[0][-1] == "."
@@ -464,7 +467,7 @@ async def test_lake_project_build_scopes_helper_module_while_submission_still_ha
             1, json.dumps(helper_ok_while_submission_has_sorry), ""
         )
     )
-    client = SeeleClient(env, endpoint="tcp://127.0.0.1:41999")
+    client = SeeleClient(env, endpoint="tcp://localhost:41999")
     helper_res = await client.build("Submission/Helpers.lean")
     assert helper_res.status == "ok"
     assert helper_res.is_clean_kernel_proof is True
@@ -517,18 +520,16 @@ async def test_seele_search_exclude_same_problem_and_sources_preserves_mathlib()
     env = _StubShellEnv(lambda _argv: ExecResult(0, json.dumps(raw_hits), ""))
     client = SeeleClient(
         env,
-        endpoint="tcp://127.0.0.1:29500",
+        endpoint="tcp://localhost:29500",
         account="my-ds-run",
         exclude_sources=("external-bench",),
         exclude_same_problem="direct_summand",
     )
     res = await client.search("derived_direct_summand regular ring", top_k=2)
     assert res.error is None
-    # Over-fetched -k (min(max(2*4, 2+20), 100) == 22) so filtering still fills top_k=2
     assert "-k" in env.commands[0]
     k_idx = env.commands[0].index("-k")
     assert int(env.commands[0][k_idx + 1]) == 22
-    # CamelCase DirectSummand + external-bench filtered; Mathlib + own-account build preserved!
     assert [h.name for h in res.hits] == [
         "IsRegularRing.direct_summand_helper",
         "Submission.local_aux",
@@ -551,7 +552,6 @@ async def test_unimported_lake_helper_module_builds_via_isolated_stage() -> None
         "ChallengeDeps.lean": b"import Mathlib\ndef cleanDep : Nat := 1\n",
         "Challenge.lean": b"import ChallengeDeps\ntheorem ch : True := by sorry\n",
         "Solution.lean": b"import Submission\n",
-        # Starter Submission.lean does NOT import Submission.ProperCohomology yet!
         "Submission.lean": (
             b"import ChallengeDeps\nimport Submission.Helpers\n"
             b"theorem direct_summand : True := by sorry\n"
@@ -614,7 +614,7 @@ async def test_unimported_lake_helper_module_builds_via_isolated_stage() -> None
         return ExecResult(0, json.dumps(payload), "")
 
     env = _StagingLakeEnv(_handler)
-    client = SeeleClient(env, endpoint="tcp://127.0.0.1:41999")
+    client = SeeleClient(env, endpoint="tcp://localhost:41999")
     res = await client.build("Submission/ProperCohomology.lean")
     assert res.status == "ok"
     assert res.is_clean_kernel_proof is True
@@ -626,5 +626,311 @@ async def test_unimported_lake_helper_module_builds_via_isolated_stage() -> None
     assert "Challenge.lean" not in snap
     assert "Submission.lean" not in snap
     assert 'roots = ["Submission.ProperCohomology"]' in snap["lakefile.toml"]
-    # Ephemeral stage directory was cleaned up after build
+    assert not any(k.startswith(".merlean/stage_") for k in files)
+
+
+async def test_stock_compat_scheme_c_v3_surfaces_max_heartbeats_and_adapted_pass() -> (
+    None
+):
+    primary_ok = {
+        "status": "ok",
+        "clean": True,
+        "modules": [
+            {"name": "Submission.DerivedPullback", "state": "built", "messages": []}
+        ],
+        "files": [
+            {"file": "Submission/DerivedPullback.lean", "status": "ok", "clean": True}
+        ],
+    }
+    stock_responses = [
+        # 1. Stock Lean 200000 whnf maxHeartbeats failure -> verdict (not infra!)
+        (
+            1,
+            {
+                "status": "failed",
+                "clean": False,
+                "error_kind": "verdict",
+                "modules": [
+                    {
+                        "name": "Submission.DerivedPullback",
+                        "state": "built",
+                        "messages": [],
+                    }
+                ],
+                "files": [
+                    {
+                        "file": "Submission/DerivedPullback.lean",
+                        "status": "ok",
+                        "clean": True,
+                    }
+                ],
+                "scheme_c_results": {
+                    "Submission.DerivedPullback": {
+                        "module": "Submission.DerivedPullback",
+                        "file": "Submission/DerivedPullback.lean",
+                        "status": "failed",
+                        "source_modified": False,
+                        "stock_verified": False,
+                        "diagnostics": [
+                            "Submission/DerivedPullback.lean:320:0: error: (deterministic) timeout at `whnf`, maximum number of heartbeats (200000) has been reached"
+                        ],
+                        "applied_rules": [],
+                        "nanoda_only_divergences": [],
+                    }
+                },
+            },
+        ),
+        # 2. Stock Lean adapted_pass (synthInstance.maxHeartbeats 20000 exceeded on un-adapted file) -> verdict!
+        (
+            0,
+            {
+                "status": "ok",
+                "clean": True,
+                "modules": [
+                    {
+                        "name": "Submission.DerivedPullback",
+                        "state": "built",
+                        "messages": [],
+                    }
+                ],
+                "files": [
+                    {
+                        "file": "Submission/DerivedPullback.lean",
+                        "status": "ok",
+                        "clean": True,
+                    }
+                ],
+                "scheme_c_results": {
+                    "Submission.DerivedPullback": {
+                        "module": "Submission.DerivedPullback",
+                        "file": "Submission/DerivedPullback.lean",
+                        "status": "adapted_pass",
+                        "source_modified": True,
+                        "stock_verified": True,
+                        "diagnostics": [
+                            "Submission/DerivedPullback.lean:568:8: error: (deterministic) timeout at `typeclass`, maximum number of heartbeats (20000) has been reached"
+                        ],
+                        "applied_rules": ["bump_synthInstance_maxHeartbeats"],
+                        "nanoda_only_divergences": [],
+                    }
+                },
+            },
+        ),
+        # 3. Clean native_pass -> passes!
+        (
+            0,
+            {
+                "status": "ok",
+                "clean": True,
+                "modules": [
+                    {
+                        "name": "Submission.DerivedPullback",
+                        "state": "built",
+                        "messages": [],
+                    }
+                ],
+                "files": [
+                    {
+                        "file": "Submission/DerivedPullback.lean",
+                        "status": "ok",
+                        "clean": True,
+                    }
+                ],
+                "scheme_c_results": {
+                    "Submission.DerivedPullback": {
+                        "module": "Submission.DerivedPullback",
+                        "file": "Submission/DerivedPullback.lean",
+                        "status": "native_pass",
+                        "source_modified": False,
+                        "stock_verified": True,
+                        "diagnostics": [],
+                        "applied_rules": [],
+                        "nanoda_only_divergences": [],
+                    }
+                },
+            },
+        ),
+    ]
+
+    def _handler(argv: list[str]) -> ExecResult:
+        if "seele-stock-check" in argv:
+            rc, payload = stock_responses.pop(0)
+            return ExecResult(rc, json.dumps(payload), "")
+        return ExecResult(0, json.dumps(primary_ok), "")
+
+    env = _StubShellEnv(_handler)
+    client = SeeleClient(
+        env,
+        endpoint="tcp://localhost:41999",
+        stock_compat="scheme_c_v3",
+        max_infra_retries=2,
+        retry_delay_seconds=0.0,
+    )
+
+    r1 = await client.build("Submission/DerivedPullback.lean")
+    assert r1.status == "failed"
+    assert r1.has_infra_fault is False
+    assert r1.error_kind == "verdict"
+    assert r1.error_messages[0].line == 320
+    assert "maximum number of heartbeats (200000)" in r1.error_messages[0].text
+
+    r2 = await client.build("Submission/DerivedPullback.lean")
+    assert r2.status == "failed"
+    assert r2.has_infra_fault is False
+    assert r2.error_kind == "verdict"
+    assert any("20000" in m.text for m in r2.error_messages)
+    assert any("source adaptation" in m.text for m in r2.error_messages)
+
+    r3 = await client.build("Submission/DerivedPullback.lean")
+    assert r3.status == "ok"
+    assert r3.is_clean_kernel_proof is True
+
+
+async def test_stock_compat_lake_project_stages_without_challenge_lean() -> None:
+    files: dict[str, bytes] = {
+        "lakefile.toml": (
+            b'name = "direct_summand"\n'
+            b'defaultTargets = ["Challenge", "Solution", "Submission"]\n\n'
+            b'[[lean_lib]]\nname = "ChallengeDeps"\n\n'
+            b'[[lean_lib]]\nname = "Submission"\n\n'
+            b'[[lean_lib]]\nname = "Challenge"\n\n'
+            b'[[lean_lib]]\nname = "Solution"\n'
+        ),
+        "lean-toolchain": b"leanprover/lean4:v4.28.0\n",
+        "lake-manifest.json": b'{"version": "1.1.0", "packages": []}\n',
+        "ChallengeDeps.lean": b"import Mathlib\ndef cleanDep : Nat := 1\n",
+        "Challenge.lean": b"import ChallengeDeps\ntheorem ch : True := by sorry\n",
+        "Solution.lean": b"import Submission\n",
+        "Submission.lean": (
+            b"import ChallengeDeps\nimport Submission.Helpers\n"
+            b"theorem direct_summand : True := helper_ok\n"
+        ),
+        "Submission/Helpers.lean": b"import ChallengeDeps\nlemma helper_ok : True := trivial\n",
+    }
+    stock_stage_snapshots: list[dict[str, str]] = []
+
+    class _LakeEnv(_StubShellEnv):
+        async def read(self, path: str) -> bytes:
+            if path in files:
+                return files[path]
+            raise EnvFileNotFound(path)
+
+        async def write(self, path: str, data: bytes) -> None:
+            files[path] = data
+
+    def _handler(argv: list[str]) -> ExecResult:
+        if "rm" in argv and "-rf" in argv:
+            stage_dir = argv[-1].rstrip("/")
+            for k in [
+                k for k in files if k == stage_dir or k.startswith(stage_dir + "/")
+            ]:
+                files.pop(k, None)
+            return ExecResult(0, "", "")
+        if "seele-stock-check" in argv:
+            stage_dir = argv[-2]
+            assert stage_dir.startswith(".merlean/stage_")
+            stock_stage_snapshots.append(
+                {
+                    k.removeprefix(stage_dir + "/"): v.decode("utf-8")
+                    for k, v in files.items()
+                    if k.startswith(stage_dir + "/")
+                }
+            )
+            payload = {
+                "status": "ok",
+                "clean": True,
+                "modules": [
+                    {"name": "ChallengeDeps", "state": "cached", "messages": []},
+                    {"name": "Submission.Helpers", "state": "built", "messages": []},
+                    {"name": "Submission", "state": "built", "messages": []},
+                    {"name": "Solution", "state": "built", "messages": []},
+                ],
+                "files": [
+                    {
+                        "file": f"{stage_dir}/Submission/Helpers.lean",
+                        "status": "ok",
+                        "clean": True,
+                    },
+                    {
+                        "file": f"{stage_dir}/Submission.lean",
+                        "status": "ok",
+                        "clean": True,
+                    },
+                    {
+                        "file": f"{stage_dir}/Solution.lean",
+                        "status": "ok",
+                        "clean": True,
+                    },
+                ],
+                "scheme_c_results": {
+                    "Submission.Helpers": {
+                        "module": "Submission.Helpers",
+                        "file": f"{stage_dir}/Submission/Helpers.lean",
+                        "status": "native_pass",
+                        "source_modified": False,
+                        "stock_verified": True,
+                        "diagnostics": [],
+                        "applied_rules": [],
+                        "nanoda_only_divergences": [],
+                    },
+                    "Submission": {
+                        "module": "Submission",
+                        "file": f"{stage_dir}/Submission.lean",
+                        "status": "native_pass",
+                        "source_modified": False,
+                        "stock_verified": True,
+                        "diagnostics": [],
+                        "applied_rules": [],
+                        "nanoda_only_divergences": [],
+                    },
+                    "Solution": {
+                        "module": "Solution",
+                        "file": f"{stage_dir}/Solution.lean",
+                        "status": "native_pass",
+                        "source_modified": False,
+                        "stock_verified": True,
+                        "diagnostics": [],
+                        "applied_rules": [],
+                        "nanoda_only_divergences": [],
+                    },
+                },
+            }
+            return ExecResult(0, json.dumps(payload), "")
+
+        # Primary `seele build --json .` includes failing Challenge.lean
+        root_payload = {
+            "status": "failed",
+            "modules": [
+                {"name": "Challenge", "state": "failed", "messages": []},
+                {"name": "ChallengeDeps", "state": "cached", "messages": []},
+                {"name": "Submission.Helpers", "state": "built", "messages": []},
+                {"name": "Submission", "state": "built", "messages": []},
+                {"name": "Solution", "state": "built", "messages": []},
+            ],
+            "files": [
+                {"file": "Challenge.lean", "status": "failed", "clean": False},
+                {"file": "Submission/Helpers.lean", "status": "ok", "clean": True},
+                {"file": "Submission.lean", "status": "ok", "clean": True},
+                {"file": "Solution.lean", "status": "ok", "clean": True},
+            ],
+        }
+        return ExecResult(1, json.dumps(root_payload), "")
+
+    env = _LakeEnv(_handler)
+    client = SeeleClient(
+        env,
+        endpoint="tcp://localhost:41999",
+        service_backed=True,  # auto -> scheme_c_v3
+    )
+    res = await client.build(
+        "Submission.lean", required_paths=("Submission/Helpers.lean",)
+    )
+    assert res.status == "ok"
+    assert res.is_clean_kernel_proof is True
+    assert len(stock_stage_snapshots) == 1
+    snap = stock_stage_snapshots[0]
+    assert "Challenge.lean" not in snap
+    assert "Submission.lean" in snap
+    assert "Submission/Helpers.lean" in snap
+    assert "Solution.lean" in snap
     assert not any(k.startswith(".merlean/stage_") for k in files)

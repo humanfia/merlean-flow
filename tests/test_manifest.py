@@ -68,9 +68,14 @@ def test_heavy_contract_and_params() -> None:
     assert roles["auditor"].permission == Permission(preset="read-only")
 
     params_cls = declared.params
-    parsed = params_cls(angles="invariant, algebraic-identity", seele_workers=4)
+    parsed = params_cls(
+        angles="invariant, algebraic-identity",
+        seele_workers=4,
+        stock_compat="scheme_c_v3",
+    )
     assert parsed.angles == ("invariant", "algebraic-identity")
     assert parsed.seele_workers == 4
+    assert parsed.stock_compat == "scheme_c_v3"
 
 
 def test_prove_params_validation() -> None:
@@ -122,6 +127,8 @@ def test_online_websearch_preserved_and_deny_paths_narrowing() -> None:
     assert heavy_defaults.max_parallel_nodes == 8
     assert heavy_defaults.max_compile_attempts == 6
     assert heavy_defaults.max_parallel_routes == 3
+    assert heavy_defaults.stock_compat == "auto"
     prove_defaults = loaded("prove").describe().params(target_files="Submission.lean")
     assert prove_defaults.max_parallel_nodes == 8
     assert prove_defaults.max_compile_attempts == 6
+    assert prove_defaults.stock_compat == "auto"

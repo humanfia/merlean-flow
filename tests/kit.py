@@ -21,23 +21,11 @@ def make_seele_handler(
     *,
     build_responses: list[dict[str, Any]] | None = None,
     search_hits: list[dict[str, Any]] | None = None,
-    manager_endpoint: str = "unix:///tmp/seele-test/seele.sock",
+    manager_endpoint: str = "unix:///seele-test/seele.sock",
     recorded_commands: list[list[str]] | None = None,
 ):
     """Return a deterministic FakeEnvDriver `run` handler simulating the `seele` CLI."""
-    queue = list(
-        build_responses
-        if build_responses is not None
-        else [
-            {
-                "status": "ok",
-                "modules": [
-                    {"name": "MerLean.Target", "state": "built", "messages": []}
-                ],
-                "files": [{"file": "MerLean/Target.lean", "status": "ok"}],
-            }
-        ]
-    )
+    queue = list(build_responses or [])
     hits = list(
         search_hits
         if search_hits is not None
@@ -74,7 +62,16 @@ def make_seele_handler(
             return ExecResult(0, "ok\n", "")
 
         if len(sub) >= 2 and sub[0] == "seele" and sub[1] == "build":
-            payload = queue.pop(0) if len(queue) > 1 else queue[0]
+            if build_responses is None:
+                path = sub[-1]
+                name = path.removesuffix(".lean").replace("/", ".")
+                payload = {
+                    "status": "ok",
+                    "modules": [{"name": name, "state": "built", "messages": []}],
+                    "files": [{"file": path, "status": "ok", "clean": True}],
+                }
+            else:
+                payload = queue.pop(0) if len(queue) > 1 else queue[0]
             rc = 0 if payload.get("status") == "ok" else 1
             return ExecResult(rc, json.dumps(payload), "")
 

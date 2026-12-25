@@ -47,6 +47,7 @@ class PlanNode(BaseModel):
     status: NodeStatus = "PENDING"
     route_id: str | None = None
     signature_hash: str | None = None
+    type_sha: str | None = None
     proof_hash: str | None = None
     version: int = 1
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -133,6 +134,7 @@ class PlanStore:
         deps: list[str] | None = None,
         route_id: str | None = None,
         signature_hash: str | None = None,
+        type_sha: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> PlanNode:
         """Add a new node (or replace an existing unproved node) after DAG cycle checks."""
@@ -153,6 +155,7 @@ class PlanStore:
             status=status,
             route_id=route_id,
             signature_hash=signature_hash,
+            type_sha=type_sha,
             metadata=dict(metadata or {}),
         )
         self._graph.nodes[node_id] = node
