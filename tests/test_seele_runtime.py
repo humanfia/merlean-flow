@@ -110,6 +110,8 @@ async def test_seele_client_handles_built_cached_failed_and_infra_retry() -> Non
     ]
 
     def _handler(argv: list[str]) -> ExecResult:
+        if "seele-stock-check" in argv:
+            return ExecResult(204, "", "")
         if "search" in argv:
             return ExecResult(
                 0,
@@ -167,7 +169,11 @@ async def test_open_seele_all_four_tiers(monkeypatch: Any) -> None:
     async with open_seele(ws1, seele_endpoint="tcp://localhost:9000") as c1:
         assert c1.tier == "existing"
         assert c1.endpoint == "tcp://localhost:9000"
-        assert c1.effective_stock_compat == "off"
+        assert c1.effective_stock_compat == "scheme_c_v3"
+    async with open_seele(
+        ws1, seele_endpoint="tcp://localhost:9000", stock_compat="off"
+    ) as c1_off:
+        assert c1_off.effective_stock_compat == "off"
     assert ws1.commands == []
 
     # Tier 2: Multi-node EnvPool (1 manager + 2 workers)
@@ -303,7 +309,7 @@ async def test_open_seele_resolves_service_spec_and_endpoint_file(
     async with open_seele(ws, seele_endpoint=f"@{ep_file}") as c_file:
         assert c_file.tier == "existing"
         assert c_file.endpoint == "tcp://localhost:38123"
-        assert c_file.effective_stock_compat == "off"
+        assert c_file.effective_stock_compat == "scheme_c_v3"
 
     events: list[str] = []
 
@@ -409,6 +415,8 @@ async def test_lake_project_build_scopes_submission_and_ignores_challenge_sorry(
     ]
 
     def _handler(argv: list[str]) -> ExecResult:
+        if "seele-stock-check" in argv:
+            return ExecResult(204, "", "")
         payload = split_responses.pop(0)
         return ExecResult(1, json.dumps(payload), "")
 
@@ -463,8 +471,10 @@ async def test_lake_project_build_scopes_helper_module_while_submission_still_ha
         ],
     }
     env = _LakeStubEnv(
-        lambda _argv: ExecResult(
-            1, json.dumps(helper_ok_while_submission_has_sorry), ""
+        lambda argv: (
+            ExecResult(204, "", "")
+            if "seele-stock-check" in argv
+            else ExecResult(1, json.dumps(helper_ok_while_submission_has_sorry), "")
         )
     )
     client = SeeleClient(env, endpoint="tcp://localhost:41999")
@@ -574,6 +584,8 @@ async def test_unimported_lake_helper_module_builds_via_isolated_stage() -> None
             files[path] = data
 
     def _handler(argv: list[str]) -> ExecResult:
+        if "seele-stock-check" in argv:
+            return ExecResult(204, "", "")
         if "rm" in argv and "-rf" in argv:
             stage_dir = argv[-1].rstrip("/")
             for k in [

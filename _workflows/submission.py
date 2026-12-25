@@ -141,6 +141,40 @@ def preflight(path: str, source: str) -> None:
             raise SubmissionError(f"{path}: invalid dependency {name}")
 
 
+def preflight_solution(source: str, *, path: str = "Solution.lean") -> None:
+    """Validate protected ``Solution.lean`` before root Stock Lean + nanoda checks."""
+    masked = mask_lean(source.removeprefix("\ufeff"))
+    if match := _FORBIDDEN.search(masked):
+        line = masked.count("\n", 0, match.start()) + 1
+        raise SubmissionError(f"{path}:{line}: forbidden {match[0]}")
+    if match := _DEBUG_OPTION.search(masked):
+        line = masked.count("\n", 0, match.start()) + 1
+        raise SubmissionError(f"{path}:{line}: forbidden set_option debug.*")
+    if match := _ZERO_HEARTBEATS.search(masked):
+        line = masked.count("\n", 0, match.start()) + 1
+        raise SubmissionError(f"{path}:{line}: forbidden unbounded maxHeartbeats 0")
+    if re.search(r"\bimport\s+(?:all\s+)?«LeanPool»", masked):
+        raise SubmissionError(f"{path}: remove quoted LeanPool import")
+    found_imports = set(_IMPORT.findall(masked))
+    for name in found_imports:
+        if name.split(".")[0] == "LeanPool":
+            raise SubmissionError(f"{path}: remove LeanPool import {name}")
+        if name in {"Solution", "Challenge"}:
+            raise SubmissionError(f"{path}: invalid dependency {name}")
+    if "Submission" not in found_imports:
+        raise SubmissionError(f"protected {path} must import Submission")
+
+
+async def submission_closure(
+    workspace: FilesEnvMixin, *, root_path: str = ROOT
+) -> list[str]:
+    """Return transitive ``Submission/*.lean`` modules imported from ``root_path``."""
+    source = await _read(workspace, root_path)
+    preflight(root_path, source)
+    closure = await _closure(workspace, root_path, source)
+    return [name for name in closure if name != root_path]
+
+
 async def _closure(workspace: FilesEnvMixin, path: str, source: str) -> dict[str, str]:
     """Follow actual imports too, including helpers that have no DAG node."""
     seen: dict[str, str] = {}
@@ -227,6 +261,5 @@ async def wire_submission(
             await _write(workspace, ROOT, root, patched)
     else:
         solution = await _read(workspace, "Solution.lean")
-        if "Submission" not in imports(solution):
-            raise SubmissionError("protected Solution.lean must import Submission")
+        preflight_solution(solution, path="Solution.lean")
     return [name for name in closure if name != ROOT]

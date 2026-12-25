@@ -26,7 +26,16 @@ from _core.research_grade import (
     WorkflowKind,
     normalize_signature,
 )
-from _seele.runtime import SeeleBuildResult, SeeleClient, SeeleSearchResult
+from _seele.runtime import (
+    SeeleBuildResult,
+    SeeleClient,
+    SeeleMessage,
+    SeeleSearchResult,
+)
+from _workflows.prover_tools import (
+    bind_prover_build_context,
+    preflight_certificate_source,
+)
 from _workflows.schemas import (
     AuditVerdict,
     CompileFixReport,
@@ -41,6 +50,7 @@ from _workflows.submission import (
     mask_lean,
     module_name,
     preflight,
+    preflight_solution,
     verify_ds_types,
     wire_submission,
 )
@@ -55,7 +65,9 @@ DEFAULT_HEAVY_ANGLES: tuple[str, ...] = (
 )
 
 _DECL_BOUNDARY_RE = re.compile(
-    r"(?m)^[ \t]*(?:@\[[^\]]*\]\s+)*(?:(?:noncomputable|private|protected|scoped|local)\s+)*"
+    r"(?m)^[ \t]*(?:set_option\s+[^\n]+?\s+in\s+)*(?:@\[[^\]]*\]\s+)*"
+    r"(?:set_option\s+[^\n]+?\s+in\s+)*"
+    r"(?:(?:noncomputable|private|protected|scoped|local)\s+)*"
     r"(theorem|lemma|def|abbrev|instance|axiom|opaque|structure|class|inductive|end|namespace|section)\b"
     r"(?:\s+([A-Za-z0-9_.']+))?"
 )
@@ -201,32 +213,77 @@ async def _build_node(
     seele: SeeleClient,
     plan_store: PlanStore,
     file_locks: dict[str, asyncio.Lock],
+    *,
+    force: bool = False,
+    check_nanoda: bool | None = None,
 ) -> SeeleBuildResult:
     """Bind split receipts to the actual import closure, including unplanned helpers.
 
     The caller owns the node's file lock. Helpers briefly take the root lock
     too, never the reverse. Separate helper builds can proceed concurrently.
     """
-    path = node.lean_file
-    if path != ROOT and not path.startswith("Submission/"):
-        return await seele.build(path)
+    path = node.lean_file.strip().removeprefix("./")
+    is_root_like = path in (ROOT, "Solution.lean") or node.node_class == "TARGET"
+    effective_nanoda = (
+        is_root_like
+        if check_nanoda is None
+        else (check_nanoda or path in (ROOT, "Solution.lean"))
+    )
+    if path != ROOT and path != "Solution.lean" and not path.startswith("Submission/"):
+        return await seele.build(path, force=force, check_nanoda=effective_nanoda)
     try:
         if path == ROOT:
             closure = await wire_submission(workspace, plan_store, node)
+        elif path == "Solution.lean":
+            proxy_root = node.model_copy(update={"lean_file": ROOT})
+            async with file_locks.setdefault(ROOT, asyncio.Lock()):
+                closure = await wire_submission(workspace, plan_store, proxy_root)
         else:
             async with file_locks.setdefault(ROOT, asyncio.Lock()):
                 closure = await wire_submission(workspace, plan_store, node)
         watched = set(closure) | {path}
-        if path == ROOT:
-            watched.add("Solution.lean")
+        if path in (ROOT, "Solution.lean"):
+            watched.update({ROOT, "Solution.lean"})
         snapshot = {f: await workspace.read(f) for f in sorted(watched)}
-        source = snapshot[path].decode()
-        preflight(path, source)
+        if path in (ROOT, "Solution.lean"):
+            preflight(ROOT, snapshot[ROOT].decode("utf-8"))
+            preflight_solution(snapshot["Solution.lean"].decode("utf-8"))
+            source = snapshot[path].decode("utf-8")
+        else:
+            source = snapshot[path].decode("utf-8")
+            preflight(path, source)
         if not _decl_exists_in_source(source, node.lean_decl):
             raise SubmissionError(f"missing declaration {node.lean_decl} in {path}")
-        result = await seele.build(path, required_paths=tuple(closure))
+        req_paths = (
+            tuple(dict.fromkeys(["Solution.lean", *closure]))
+            if path in (ROOT, "Solution.lean")
+            else tuple(closure)
+        )
+        build_target = ROOT if path == "Solution.lean" else path
+        result = await seele.build(
+            build_target,
+            force=force,
+            required_paths=req_paths,
+            check_nanoda=effective_nanoda,
+        )
         for f, data in snapshot.items():
-            if await workspace.read(f) != data:
+            cur = await workspace.read(f)
+            if cur != data:
+                if (
+                    f != "Solution.lean"
+                    and f in result.adapted_files
+                    and hashlib.sha256(cur).hexdigest() == result.adapted_files[f]
+                ):
+                    cur_text = cur.decode("utf-8")
+                    preflight(f, cur_text)
+                    if f == path and not _decl_exists_in_source(
+                        cur_text, node.lean_decl
+                    ):
+                        raise SubmissionError(
+                            f"missing declaration {node.lean_decl} in {path}"
+                        )
+                    verify_ds_types(plan_store)
+                    continue
                 raise SubmissionError(f"{f} changed during build, recheck required")
         return result
     except (SubmissionError, EnvFileNotFound) as exc:
@@ -299,6 +356,14 @@ async def _prove_node_with_fence(
                 pre_build = await _build_node(
                     node, workspace, seele, plan_store, file_locks
                 )
+                for adapted_f in pre_build.adapted_files:
+                    await _verify_on_disk_file_anchors(
+                        adapted_f,
+                        workspace=workspace,
+                        grade_engine=grade_engine,
+                        require_present=require_disk_anchors,
+                        state_lock=state_lock,
+                    )
                 async with AsyncExitStack() as pre_stack:
                     if state_lock is not None:
                         await pre_stack.enter_async_context(state_lock)
@@ -344,6 +409,10 @@ async def _prove_node_with_fence(
             seele_env_str = seele.shell_env_assignment()
             guard_notice = seele.anti_copy_prompt_notice()
             scout_hint = ""
+            is_root_like = (
+                node.lean_file.strip().removeprefix("./") in (ROOT, "Solution.lean")
+                or node.node_class == "TARGET"
+            )
 
             for attempt in range(1, max(1, max_attempts) + 1):
                 session = await prover.spawn()
@@ -357,6 +426,7 @@ async def _prove_node_with_fence(
                     f"NODE_CLASS: {node.node_class}\n"
                     f"EXPLORER_HINT: {scout_hint}\n"
                     f"SEELE_ENV: {seele_env_str}\n"
+                    f"BUILD_TOOL: lean_build check --file {node.lean_file}\n"
                     f"{guard_notice}"
                     f"AXIOM_POLICY: strict (0 sorry across {node.lean_file}, standard axioms only)\n"
                     f"PLAN_GRAPH_CONTEXT: {plan_hits}\n"
@@ -378,13 +448,92 @@ async def _prove_node_with_fence(
                         f"- {d}" for d in last_diagnostics
                     )
 
-                report = await run_structured(
-                    prover,
-                    prompt,
-                    session=session,
-                    env=workspace,
-                    output_schema=CompileFixReport,
-                )
+                async def _heavy_interactive_check(
+                    req_path: str, force: bool
+                ) -> tuple[SeeleBuildResult, bool]:
+                    norm_req = req_path.strip().removeprefix("./")
+                    if norm_req == node.lean_file.strip().removeprefix("./"):
+                        try:
+                            await _verify_on_disk_file_anchors(
+                                node.lean_file,
+                                workspace=workspace,
+                                grade_engine=grade_engine,
+                                require_present=require_disk_anchors,
+                                state_lock=state_lock,
+                            )
+                        except AnchorMismatchError as exc:
+                            return (
+                                SeeleBuildResult(
+                                    status="failed",
+                                    clean=False,
+                                    error_kind="verdict",
+                                    error=str(exc),
+                                    messages=[
+                                        SeeleMessage(
+                                            severity="error",
+                                            file=node.lean_file,
+                                            text=str(exc),
+                                        )
+                                    ],
+                                ),
+                                is_root_like,
+                            )
+                        res = await _build_node(
+                            node,
+                            workspace,
+                            seele,
+                            plan_store,
+                            file_locks,
+                            force=force,
+                        )
+                        for adapted_f in res.adapted_files:
+                            await _verify_on_disk_file_anchors(
+                                adapted_f,
+                                workspace=workspace,
+                                grade_engine=grade_engine,
+                                require_present=require_disk_anchors,
+                                state_lock=state_lock,
+                            )
+                        return res, is_root_like
+
+                    try:
+                        raw_other = (await workspace.read(norm_req)).decode("utf-8")
+                        preflight_certificate_source(norm_req, raw_other)
+                    except EnvFileNotFound:
+                        pass
+                    except SubmissionError as exc:
+                        return (
+                            SeeleBuildResult(
+                                status="failed",
+                                clean=False,
+                                error_kind="verdict",
+                                error=str(exc),
+                                messages=[
+                                    SeeleMessage(
+                                        severity="error", file=norm_req, text=str(exc)
+                                    )
+                                ],
+                            ),
+                            norm_req in (ROOT, "Solution.lean"),
+                        )
+                    need_nanoda = norm_req in (ROOT, "Solution.lean")
+                    res = await seele.build(
+                        norm_req, force=force, check_nanoda=need_nanoda
+                    )
+                    return res, need_nanoda
+
+                with bind_prover_build_context(
+                    target_file=node.lean_file,
+                    seele=seele,
+                    check_fn=_heavy_interactive_check,
+                ):
+                    report = await run_structured(
+                        prover,
+                        prompt,
+                        session=session,
+                        env=workspace,
+                        output_schema=CompileFixReport,
+                    )
 
                 # Enforce theorem-face anchor lock on on-disk source (and report fallback when file is virtual).
                 verified_on_disk = await _verify_on_disk_file_anchors(
@@ -409,6 +558,14 @@ async def _prove_node_with_fence(
                 build_res = await _build_node(
                     node, workspace, seele, plan_store, file_locks
                 )
+                for adapted_f in build_res.adapted_files:
+                    await _verify_on_disk_file_anchors(
+                        adapted_f,
+                        workspace=workspace,
+                        grade_engine=grade_engine,
+                        require_present=require_disk_anchors,
+                        state_lock=state_lock,
+                    )
                 async with AsyncExitStack() as ev_stack:
                     if state_lock is not None:
                         await ev_stack.enter_async_context(state_lock)
@@ -501,7 +658,22 @@ async def _drive_ready_dag(
             require_present=require_disk_anchors,
             state_lock=state_lock,
         )
-        build = await _build_node(target_node, workspace, seele, plan_store, file_locks)
+        build = await _build_node(
+            target_node,
+            workspace,
+            seele,
+            plan_store,
+            file_locks,
+            check_nanoda=True,
+        )
+        for adapted_f in build.adapted_files:
+            await _verify_on_disk_file_anchors(
+                adapted_f,
+                workspace=workspace,
+                grade_engine=grade_engine,
+                require_present=require_disk_anchors,
+                state_lock=state_lock,
+            )
         if grade_engine.verify_seele_evidence(
             build, summary=f"resumed target={target_id}"
         ).passed:
@@ -872,10 +1044,24 @@ async def run_auto_research(
             )
             target_node = plan_store.get_node(spec.target_id)
             build_res = (
-                await _build_node(target_node, workspace, seele, plan_store, {})
+                await _build_node(
+                    target_node,
+                    workspace,
+                    seele,
+                    plan_store,
+                    {},
+                    check_nanoda=True,
+                )
                 if file_path == target_node.lean_file
-                else await seele.build(file_path)
+                else await seele.build(file_path, check_nanoda=True)
             )
+            for adapted_f in build_res.adapted_files:
+                await _verify_on_disk_file_anchors(
+                    adapted_f,
+                    workspace=workspace,
+                    grade_engine=grade_engine,
+                    require_present=True,
+                )
             ev = grade_engine.verify_seele_evidence(
                 build_res,
                 summary=f"heavy target_file={file_path}",

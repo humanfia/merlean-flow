@@ -20,12 +20,14 @@ def loaded(name: str = "heavy") -> Any:
 def make_seele_handler(
     *,
     build_responses: list[dict[str, Any]] | None = None,
+    stock_responses: list[dict[str, Any]] | None = None,
     search_hits: list[dict[str, Any]] | None = None,
     manager_endpoint: str = "unix:///seele-test/seele.sock",
     recorded_commands: list[list[str]] | None = None,
 ):
     """Return a deterministic FakeEnvDriver `run` handler simulating the `seele` CLI."""
     queue = list(build_responses or [])
+    stock_queue = list(stock_responses or [])
     hits = list(
         search_hits
         if search_hits is not None
@@ -52,6 +54,15 @@ def make_seele_handler(
             while idx < len(argv) and "=" in argv[idx]:
                 idx += 1
         sub = argv[idx:]
+
+        if "seele-stock-check" in sub:
+            if stock_responses is None:
+                return ExecResult(
+                    204, "", "offline stub: seele python client unavailable\n"
+                )
+            payload = stock_queue.pop(0) if len(stock_queue) > 1 else stock_queue[0]
+            rc = 0 if payload.get("status") == "ok" else 1
+            return ExecResult(rc, json.dumps(payload), "")
 
         if len(sub) >= 3 and sub[0] == "seele" and sub[1] == "manager":
             if sub[2] == "start":

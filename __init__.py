@@ -59,6 +59,7 @@ from _workflows.heavy import (
 )
 from _workflows.lite import DEFAULT_LITE_ANGLES, run_lite
 from _workflows.paper_writing import PaperMode, run_paper_writing
+from _workflows.prover_tools import LEAN_BUILD_CLI
 
 # ---------------------------------------------------------------------------
 # Environments & Pools (4-tier zero-config Seele lifecycle)
@@ -228,10 +229,11 @@ class Planner(_DenyPathsAgentMixin, Agent):
 
 
 class Prover(_DenyPathsAgentMixin, Agent):
-    """Runs compile-fix on assigned Lean 4 files backed by Seele build/search."""
+    """Runs compile-fix on assigned Lean 4 files backed by Seele + scheme_c_v3 build/search."""
 
     _permission = Permission(preset="workspace-write", network=True)
     _skills = ("compile-fix",)
+    _clis = (LEAN_BUILD_CLI,)
 
 
 class Explorer(_DenyPathsAgentMixin, Agent):
@@ -357,7 +359,7 @@ class _SeeleParams(FlowParams):
     )
     stock_compat: StockCompatMode = Field(
         default="auto",
-        description="Stock Lean compatibility check mode ('auto' enables scheme_c_v3 on @service bridges, 'scheme_c_v3', or 'off').",
+        description="Stock Lean compatibility check mode ('auto' enables scheme_c_v3 across live Seele endpoints, 'scheme_c_v3', or 'off').",
         json_schema_extra={"section": "Seele"},
     )
     deny_paths: tuple[str, ...] = Field(

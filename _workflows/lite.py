@@ -17,7 +17,8 @@ from hmz.flows import (
 
 from _core.plan_store import PlanStore
 from _core.research_grade import GradeEngine, GradeLevel, GradeRecord
-from _seele.runtime import SeeleClient
+from _seele.runtime import SeeleBuildResult, SeeleClient
+from _workflows.prover_tools import bind_prover_build_context, verify_lite_certificate
 from _workflows.schemas import (
     AuditVerdict,
     CompileFixReport,
@@ -224,19 +225,43 @@ async def run_lite(
         cert_prompt = (
             f"Write a targeted Lean 4 certificate in `{certificate_file}` for:\n{task}\n\n"
             f"SEELE_ENV: {seele.shell_env_assignment()}\n"
+            f"BUILD_TOOL: lean_build check --file {certificate_file}\n"
             f"{guard_notice}"
             f"NL PROOF:\n{nl_proof}\n\n"
             f"SEELE SEARCH HITS: {[h.model_dump() for h in search_res.hits]}\n"
-            "Ensure zero sorry and standard Lean 4 axioms only."
+            "Verify your certificate interactively with `lean_build check --file "
+            f"{certificate_file}` (enforces Stock Lean v4.36.0 scheme_c_v3 + nanoda), "
+            "ensuring zero sorry and standard Lean 4 axioms only."
         )
-        await run_structured(
-            prover,
-            cert_prompt,
-            session=prover_session,
-            env=workspace,
-            output_schema=CompileFixReport,
+
+        async def _lite_interactive_check(
+            req_path: str, force: bool
+        ) -> tuple[SeeleBuildResult, bool]:
+            res = await verify_lite_certificate(
+                req_path,
+                workspace=workspace,
+                seele=seele,
+                force=force,
+            )
+            return res, True
+
+        with bind_prover_build_context(
+            target_file=certificate_file,
+            seele=seele,
+            check_fn=_lite_interactive_check,
+        ):
+            await run_structured(
+                prover,
+                cert_prompt,
+                session=prover_session,
+                env=workspace,
+                output_schema=CompileFixReport,
+            )
+        build_res = await verify_lite_certificate(
+            certificate_file,
+            workspace=workspace,
+            seele=seele,
         )
-        build_res = await seele.build(certificate_file)
         ev = grade_engine.verify_seele_evidence(
             build_res, summary=f"targeted Lite certificate: {certificate_file}"
         )
