@@ -26,7 +26,9 @@ from _core.research_grade import (
     WorkflowKind,
     normalize_signature,
 )
+from _seele.native import fingerprints
 from _seele.runtime import (
+    NativeVerificationError,
     SeeleBuildResult,
     SeeleClient,
     SeeleMessage,
@@ -57,6 +59,7 @@ from _workflows.submission import (
 
 PLAN_STORE_PATH = ".merlean/plan_store.json"
 GRADE_RECORD_PATH = ".merlean/grade_record.json"
+_NATIVE_FAILURE = "native Stock Lean verification failed"
 
 DEFAULT_HEAVY_ANGLES: tuple[str, ...] = (
     "algebraic-identity",
@@ -215,7 +218,7 @@ async def _build_node(
     file_locks: dict[str, asyncio.Lock],
     *,
     force: bool = False,
-    check_nanoda: bool | None = None,
+    check_nanoda: bool = False,
 ) -> SeeleBuildResult:
     """Bind split receipts to the actual import closure, including unplanned helpers.
 
@@ -224,13 +227,11 @@ async def _build_node(
     """
     path = node.lean_file.strip().removeprefix("./")
     is_root_like = path in (ROOT, "Solution.lean") or node.node_class == "TARGET"
-    effective_nanoda = (
-        is_root_like
-        if check_nanoda is None
-        else (check_nanoda or path in (ROOT, "Solution.lean"))
-    )
+    effective_nanoda = is_root_like or check_nanoda
     if path != ROOT and path != "Solution.lean" and not path.startswith("Submission/"):
-        return await seele.build(path, force=force, check_nanoda=effective_nanoda)
+        return await seele.build(
+            path, stock=True, force=force, check_nanoda=effective_nanoda
+        )
     try:
         if path == ROOT:
             closure = await wire_submission(workspace, plan_store, node)
@@ -262,6 +263,7 @@ async def _build_node(
         build_target = ROOT if path == "Solution.lean" else path
         result = await seele.build(
             build_target,
+            stock=True,
             force=force,
             required_paths=req_paths,
             check_nanoda=effective_nanoda,
@@ -269,22 +271,11 @@ async def _build_node(
         for f, data in snapshot.items():
             cur = await workspace.read(f)
             if cur != data:
-                if (
-                    f != "Solution.lean"
-                    and f in result.adapted_files
-                    and hashlib.sha256(cur).hexdigest() == result.adapted_files[f]
-                ):
-                    cur_text = cur.decode("utf-8")
-                    preflight(f, cur_text)
-                    if f == path and not _decl_exists_in_source(
-                        cur_text, node.lean_decl
-                    ):
-                        raise SubmissionError(
-                            f"missing declaration {node.lean_decl} in {path}"
-                        )
-                    verify_ds_types(plan_store)
-                    continue
-                raise SubmissionError(f"{f} changed during build, recheck required")
+                return SeeleBuildResult(
+                    status="failed",
+                    error=f"{f} changed during build, recheck required",
+                    error_kind="stale",
+                )
         return result
     except (SubmissionError, EnvFileNotFound) as exc:
         return SeeleBuildResult(status="failed", error=str(exc), error_kind="verdict")
@@ -307,6 +298,89 @@ def _diagnostics(build: SeeleBuildResult) -> list[str]:
     ] or ["seele build failed"]
 
 
+async def _invalidate_stale(workspace: FilesEnvMixin, store: PlanStore) -> set[str]:
+    """Check each file once, including unplanned imports and pinned Lake inputs."""
+    proved = [n for n in store.nodes.values() if n.status == "PROVED"]
+    current = await fingerprints(
+        workspace, {f for n in proved for f in n.native_inputs}
+    )
+    changed = {
+        n.id
+        for n in proved
+        if (
+            not n.proof_hash
+            or not n.native_inputs.get(n.lean_file.removeprefix("./"))
+            or any(current[f] != digest for f, digest in n.native_inputs.items())
+            or any(
+                dep not in store.nodes or store.get_node(dep).status != "PROVED"
+                for dep in n.deps
+            )
+        )
+    }
+    invalid = store.invalidate_proofs(changed)
+    if invalid:
+        await store.save_to_env(workspace, PLAN_STORE_PATH)
+    return invalid
+
+
+async def _accept_native(
+    node: PlanNode,
+    build: SeeleBuildResult,
+    workspace: FilesEnvMixin,
+    store: PlanStore,
+    grade: GradeEngine,
+    summary: str,
+) -> bool:
+    """Commit only the module version checked by both native verifiers."""
+    if build.is_clean_kernel_proof and not build.native_inputs.get(
+        node.lean_file.removeprefix("./")
+    ):
+        build = SeeleBuildResult(
+            status="failed",
+            error="missing native Stock Lean receipt",
+            native_failed=True,
+        )
+    ev = grade.verify_seele_evidence(build, summary=summary)
+    if ev.passed:
+        await _invalidate_stale(workspace, store)
+        if any(store.get_node(d).status != "PROVED" for d in node.deps) or (
+            await fingerprints(workspace, set(build.native_inputs))
+            != build.native_inputs
+        ):
+            node.status = "INVALIDATED"
+            return False
+        proof_hash = hashlib.sha256(f"{node.id}:{ev.digest}".encode()).hexdigest()
+        store.mark_proved(
+            node.id, proof_hash=proof_hash, native_inputs=build.native_inputs
+        )
+        await store.save_to_env(workspace, PLAN_STORE_PATH)
+        return True
+    if build.error_kind == "stale":
+        node.status = "INVALIDATED"
+    elif build.native_failed:
+        store.mark_failed(
+            node.id, reason=_NATIVE_FAILURE, diagnostics=_diagnostics(build)
+        )
+        await store.save_to_env(workspace, PLAN_STORE_PATH)
+    return False
+
+
+def _raise_native_failure(store: PlanStore, targets: set[str]) -> None:
+    latest = {f.node_id: f for f in store.failures}
+    for nid in sorted(targets):
+        if nid not in store.nodes:
+            continue
+        node = store.get_node(nid)
+        failure = latest.get(nid)
+        if node.status == "FAILED" and failure and failure.reason == _NATIVE_FAILURE:
+            raise NativeVerificationError(
+                f"{nid}: {failure.reason}: " + "\n".join(failure.diagnostics)
+            )
+    for nid in sorted(targets & store.nodes.keys()):
+        if store.get_node(nid).status == "INVALIDATED":
+            raise NativeVerificationError(f"{nid}: stale native Stock Lean receipt")
+
+
 async def _prove_node_with_fence(
     node: PlanNode,
     *,
@@ -320,6 +394,7 @@ async def _prove_node_with_fence(
     prover_sem: asyncio.Semaphore | None = None,
     state_lock: asyncio.Lock | None = None,
     max_attempts: int = 6,
+    is_target: bool = False,
     target_decl: str | None = None,
     require_disk_anchors: bool = False,
 ) -> bool:
@@ -354,7 +429,12 @@ async def _prove_node_with_fence(
                     state_lock=state_lock,
                 )
                 pre_build = await _build_node(
-                    node, workspace, seele, plan_store, file_locks
+                    node,
+                    workspace,
+                    seele,
+                    plan_store,
+                    file_locks,
+                    check_nanoda=is_target,
                 )
                 for adapted_f in pre_build.adapted_files:
                     await _verify_on_disk_file_anchors(
@@ -367,17 +447,17 @@ async def _prove_node_with_fence(
                 async with AsyncExitStack() as pre_stack:
                     if state_lock is not None:
                         await pre_stack.enter_async_context(state_lock)
-                    pre_ev = grade_engine.verify_seele_evidence(
+                    if await _accept_native(
+                        node,
                         pre_build,
-                        summary=f"preexisting node={node.id} file={node.lean_file}",
-                    )
-                    if pre_ev.passed:
-                        proof_hash = hashlib.sha256(
-                            f"{node.id}:{pre_ev.digest}".encode()
-                        ).hexdigest()
-                        plan_store.mark_proved(node.id, proof_hash=proof_hash)
-                        await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
+                        workspace,
+                        plan_store,
+                        grade_engine,
+                        f"preexisting node={node.id} file={node.lean_file}",
+                    ):
                         return True
+                    if node.status in ("FAILED", "INVALIDATED"):
+                        return False
                 last_diagnostics = _diagnostics(pre_build)
             elif node.lean_file == ROOT:
                 # The prover must see child names even when the starter has holes.
@@ -410,7 +490,8 @@ async def _prove_node_with_fence(
             guard_notice = seele.anti_copy_prompt_notice()
             scout_hint = ""
             is_root_like = (
-                node.lean_file.strip().removeprefix("./") in (ROOT, "Solution.lean")
+                is_target
+                or node.lean_file.strip().removeprefix("./") in (ROOT, "Solution.lean")
                 or node.node_class == "TARGET"
             )
 
@@ -485,6 +566,7 @@ async def _prove_node_with_fence(
                             plan_store,
                             file_locks,
                             force=force,
+                            check_nanoda=is_target,
                         )
                         for adapted_f in res.adapted_files:
                             await _verify_on_disk_file_anchors(
@@ -518,7 +600,7 @@ async def _prove_node_with_fence(
                         )
                     need_nanoda = norm_req in (ROOT, "Solution.lean")
                     res = await seele.build(
-                        norm_req, force=force, check_nanoda=need_nanoda
+                        norm_req, stock=True, force=force, check_nanoda=need_nanoda
                     )
                     return res, need_nanoda
 
@@ -556,7 +638,12 @@ async def _prove_node_with_fence(
                         grade_engine.verify_anchor(target_decl, report.signature)
 
                 build_res = await _build_node(
-                    node, workspace, seele, plan_store, file_locks
+                    node,
+                    workspace,
+                    seele,
+                    plan_store,
+                    file_locks,
+                    check_nanoda=is_target,
                 )
                 for adapted_f in build_res.adapted_files:
                     await _verify_on_disk_file_anchors(
@@ -569,17 +656,17 @@ async def _prove_node_with_fence(
                 async with AsyncExitStack() as ev_stack:
                     if state_lock is not None:
                         await ev_stack.enter_async_context(state_lock)
-                    ev = grade_engine.verify_seele_evidence(
+                    if await _accept_native(
+                        node,
                         build_res,
-                        summary=f"node={node.id} attempt={attempt} file={node.lean_file}",
-                    )
-                    if ev.passed:
-                        proof_hash = hashlib.sha256(
-                            f"{node.id}:{ev.digest}".encode()
-                        ).hexdigest()
-                        plan_store.mark_proved(node.id, proof_hash=proof_hash)
-                        await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
+                        workspace,
+                        plan_store,
+                        grade_engine,
+                        f"node={node.id} attempt={attempt} file={node.lean_file}",
+                    ):
                         return True
+                    if node.status in ("FAILED", "INVALIDATED"):
+                        return False
 
                 last_diagnostics = _diagnostics(build_res)
 
@@ -647,46 +734,15 @@ async def _drive_ready_dag(
         if nid in plan_store.nodes and plan_store.get_node(nid).status == "IN_PROGRESS":
             plan_store.get_node(nid).status = "PENDING"
 
+    # A legacy PROVED bit or a prior root receipt cannot certify this invocation.
+    await _invalidate_stale(workspace, plan_store)
     if plan_store.is_cone_proved(target_id):
-        target_node = plan_store.get_node(target_id)
-        if not target_node.lean_file:
-            return True
-        await _verify_on_disk_file_anchors(
-            target_node.lean_file,
-            workspace=workspace,
-            grade_engine=grade_engine,
-            require_present=require_disk_anchors,
-            state_lock=state_lock,
-        )
-        build = await _build_node(
-            target_node,
-            workspace,
-            seele,
-            plan_store,
-            file_locks,
-            check_nanoda=True,
-        )
-        for adapted_f in build.adapted_files:
-            await _verify_on_disk_file_anchors(
-                adapted_f,
-                workspace=workspace,
-                grade_engine=grade_engine,
-                require_present=require_disk_anchors,
-                state_lock=state_lock,
-            )
-        if grade_engine.verify_seele_evidence(
-            build, summary=f"resumed target={target_id}"
-        ).passed:
-            return True
-        plan_store.mark_failed(
-            target_id,
-            reason="resumed target failed revalidation",
-            diagnostics=_diagnostics(build),
-        )
+        plan_store.invalidate_proofs({target_id})
+        await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
 
     attempted: set[str] = set()
     in_flight: dict[asyncio.Task[bool], str] = {}
-    max_passes = max(1, len(cone) if max_rounds is None else max_rounds)
+    max_passes = max(1, len(cone) + 1 if max_rounds is None else max_rounds)
 
     for _ in range(max_passes):
         any_proved_in_pass = False
@@ -719,6 +775,7 @@ async def _drive_ready_dag(
                             prover_sem=prover_sem,
                             state_lock=state_lock,
                             max_attempts=max_compile_attempts,
+                            is_target=cand.id == target_id,
                             target_decl=target_decl,
                             require_disk_anchors=require_disk_anchors,
                         )
@@ -753,10 +810,20 @@ async def _drive_ready_dag(
                 await asyncio.gather(*in_flight.keys(), return_exceptions=True)
             raise
 
-        async with state_lock:
-            await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
-        if plan_store.is_cone_proved(target_id) or not any_proved_in_pass:
+        # All writers have drained. A concurrent sibling, import wiring or a
+        # later prover turn can have changed a previously verified helper.
+        await _invalidate_stale(workspace, plan_store)
+        await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
+        if plan_store.is_cone_proved(target_id):
             break
+        retry = {
+            nid
+            for nid in attempted
+            if plan_store.get_node(nid).status in ("INVALIDATED", "READY")
+        }
+        if not retry and not any_proved_in_pass:
+            break
+        attempted.difference_update(retry)
 
     return plan_store.is_cone_proved(target_id)
 
@@ -959,8 +1026,8 @@ async def run_auto_research(
                 raise AnchorMismatchError(f"plan drift for {item.id}")
             if item.lean_file != ROOT:
                 module_name(item.lean_file)
-        if {"direct_summand", "derived_direct_summand"} <= grade_engine.anchors.keys():
-            verify_ds_types(plan_store)
+        # Check frozen type keys for every submission, independent of theorem names.
+        verify_ds_types(plan_store)
         await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
 
     # Phase A cold-start faithfulness check (resumable)
@@ -1034,7 +1101,8 @@ async def run_auto_research(
     )
 
     # Ensure every explicitly requested target_file builds cleanly with intact anchors.
-    if cone_proved and existing_target_decls:
+    requested_inputs = []
+    if cone_proved and target_files:
         for file_path in target_files:
             await _verify_on_disk_file_anchors(
                 file_path,
@@ -1053,7 +1121,7 @@ async def run_auto_research(
                     check_nanoda=True,
                 )
                 if file_path == target_node.lean_file
-                else await seele.build(file_path, check_nanoda=True)
+                else await seele.build(file_path, stock=True, check_nanoda=True)
             )
             for adapted_f in build_res.adapted_files:
                 await _verify_on_disk_file_anchors(
@@ -1066,9 +1134,18 @@ async def run_auto_research(
                 build_res,
                 summary=f"heavy target_file={file_path}",
             )
-            if not ev.passed:
+            if not ev.passed or not build_res.native_inputs.get(
+                file_path.removeprefix("./")
+            ):
+                plan_store.mark_failed(
+                    spec.target_id,
+                    reason=_NATIVE_FAILURE,
+                    diagnostics=_diagnostics(build_res),
+                )
+                await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
                 cone_proved = False
                 break
+            requested_inputs.append(build_res.native_inputs)
 
     # Cold-start GOLD semantic audits
     audits_passed, audit_conditions = await _run_gold_audits(
@@ -1080,6 +1157,19 @@ async def run_auto_research(
         include_decomposition=True,
     )
 
+    await _invalidate_stale(workspace, plan_store)
+    # Explicit target files can be outside the plan. Bind their receipts to
+    # the same post-audit bytes as the main dependency cone.
+    current = await fingerprints(
+        workspace, {p for inputs in requested_inputs for p in inputs}
+    )
+    if any(
+        current[p] != digest
+        for inputs in requested_inputs
+        for p, digest in inputs.items()
+    ):
+        plan_store.invalidate_proofs({spec.target_id})
+    cone_proved = cone_proved and plan_store.is_cone_proved(spec.target_id)
     merged_conditions = list(
         dict.fromkeys(
             [*spec.conditions, *faith_verdict.conditions_detected, *audit_conditions]
@@ -1104,6 +1194,7 @@ async def run_auto_research(
     await GradeEngine.save_record_to_env(workspace, GRADE_RECORD_PATH, record)
     await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
 
+    _raise_native_failure(plan_store, set(plan_store.dependency_cone(spec.target_id)))
     return {
         "workflow": "heavy",
         "grade": record.grade,
@@ -1207,6 +1298,8 @@ async def run_formalize(
         include_decomposition=True,
     )
 
+    await _invalidate_stale(workspace, plan_store)
+    cone_proved = cone_proved and plan_store.is_cone_proved(spec.target_id)
     workflow_kind: WorkflowKind = "formalize"
     grade = "GOLD" if (cone_proved and audits_passed) else "UNGRADED"
     record = grade_engine.record_grade(
@@ -1219,6 +1312,7 @@ async def run_formalize(
     await GradeEngine.save_record_to_env(workspace, GRADE_RECORD_PATH, record)
     await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
 
+    _raise_native_failure(plan_store, set(plan_store.dependency_cone(spec.target_id)))
     return {
         "workflow": "formalize",
         "grade": record.grade,
@@ -1249,10 +1343,12 @@ async def run_prove(
         workspace, PLAN_STORE_PATH, project_id="merlean-prove"
     )
     grade_engine = GradeEngine(strict_axioms=True)
-    completed: set[str] = set(
-        state["proved_files"] if state is not None and "proved_files" in state else []
-    )
-
+    # Resume through the same native fast path as any other on-disk file.
+    # A journal entry cannot stand in for today's compiler verdict.
+    await _invalidate_stale(workspace, plan_store)
+    if state is not None:
+        state["proved_files"] = []
+    file_nodes: dict[str, list[PlanNode]] = {}
     anchored_files: list[str] = []
     for file_path in target_files:
         try:
@@ -1280,47 +1376,38 @@ async def run_prove(
                     lean_decl=decl_name,
                     node_class="TARGET",
                 )
+            stored = plan_store.get_node(node_id)
+            if stored.lean_file != file_path or normalize_signature(
+                stored.statement
+            ) != normalize_signature(sig):
+                raise AnchorMismatchError(
+                    f"conflicting file or signature for {decl_name}"
+                )
+            file_nodes.setdefault(file_path, []).append(stored)
         anchored_files.append(file_path)
 
     file_locks: dict[str, asyncio.Lock] = {}
     state_lock = asyncio.Lock()
     prover_sem = asyncio.Semaphore(max(1, max_parallel_nodes))
 
-    async def _prove_one_file(file_path: str) -> bool:
-        if file_path in completed:
-            await _verify_on_disk_file_anchors(
-                file_path,
-                workspace=workspace,
-                grade_engine=grade_engine,
-                require_present=True,
-                state_lock=state_lock,
-            )
-            async with state_lock:
-                resumed_node = next(
-                    n for n in plan_store.nodes.values() if n.lean_file == file_path
-                )
-            build_res = await _build_node(
-                resumed_node, workspace, seele, plan_store, file_locks
-            )
-            async with state_lock:
-                ev = grade_engine.verify_seele_evidence(
-                    build_res, summary=f"resumed file={file_path}"
-                )
-                if ev.passed:
-                    for node in plan_store.nodes.values():
-                        if node.lean_file == file_path:
-                            plan_store.mark_proved(node.id, proof_hash="resumed")
-                    return True
-                completed.discard(file_path)
+    requested = {n.id for nodes in file_nodes.values() for n in nodes}
+    for saved in plan_store.nodes.values():
+        if (
+            saved.id.startswith("prove:")
+            and saved.lean_file in target_files
+            and saved.id not in requested
+        ):
+            raise AnchorMismatchError(f"missing frozen declaration {saved.lean_decl}")
+    plan_store.invalidate_proofs(requested)
+    await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
 
-        async with state_lock:
-            file_nodes = [
-                n for n in plan_store.nodes.values() if n.lean_file == file_path
-            ]
-        file_proved = True
-        file_module_clean = False
-        for node in file_nodes:
-            if file_module_clean:
+    async def _prove_one_file(file_path: str) -> bool:
+        nodes = file_nodes[file_path]
+        first = nodes[0]
+        for node in nodes:
+            if node != first:
+                # One module can contain many declarations. Reuse a native pass
+                # only while all its exact inputs and every anchor still match.
                 await _verify_on_disk_file_anchors(
                     file_path,
                     workspace=workspace,
@@ -1329,7 +1416,16 @@ async def run_prove(
                     state_lock=state_lock,
                 )
                 async with state_lock:
-                    plan_store.mark_proved(node.id, proof_hash="module-verified")
+                    await _invalidate_stale(workspace, plan_store)
+                    if first.status != "PROVED":
+                        return False
+                    plan_store.mark_proved(
+                        node.id,
+                        proof_hash=hashlib.sha256(
+                            f"{node.id}:{first.proof_hash}".encode()
+                        ).hexdigest(),
+                        native_inputs=first.native_inputs,
+                    )
                 continue
             ok = await _prove_node_with_fence(
                 node,
@@ -1343,28 +1439,28 @@ async def run_prove(
                 prover_sem=prover_sem,
                 state_lock=state_lock,
                 max_attempts=max_compile_attempts,
+                is_target=True,
                 target_decl=node.lean_decl,
                 require_disk_anchors=True,
             )
-            if ok:
-                file_module_clean = True
-            else:
-                file_proved = False
-        if file_proved:
-            async with state_lock:
-                completed.add(file_path)
-                if state is not None:
-                    state["proved_files"] = sorted(completed)
-        return file_proved
+            if not ok:
+                return False
+        return True
 
-    file_results = await asyncio.gather(*(_prove_one_file(fp) for fp in anchored_files))
-    all_proved = (
-        bool(anchored_files)
-        and len(anchored_files) == len(target_files)
-        and all(file_results)
-    )
+    pending = set(anchored_files)
+    for _ in range(len(pending) + 1):
+        if not pending:
+            break
+        await asyncio.gather(*(_prove_one_file(fp) for fp in sorted(pending)))
+        await _invalidate_stale(workspace, plan_store)
+        pending = {
+            fp
+            for fp, nodes in file_nodes.items()
+            if any(n.status in ("INVALIDATED", "READY") for n in nodes)
+            and not any(n.status == "FAILED" for n in nodes)
+        }
 
-    target_id = next(iter(plan_store.nodes)) if plan_store.nodes else "prove:empty"
+    target_id = next((nodes[0].id for nodes in file_nodes.values()), "prove:empty")
     audits_passed, audit_conditions = await _run_gold_audits(
         auditor,
         task=task,
@@ -1374,6 +1470,15 @@ async def run_prove(
         include_decomposition=False,
     )
 
+    await _invalidate_stale(workspace, plan_store)
+    completed = {
+        fp
+        for fp, nodes in file_nodes.items()
+        if all(n.status == "PROVED" for n in nodes)
+    }
+    if state is not None:
+        state["proved_files"] = sorted(completed)
+    all_proved = bool(completed) and completed == set(target_files)
     grade = "GOLD" if (all_proved and anchored_files and audits_passed) else "UNGRADED"
     record = grade_engine.record_grade(
         target_id=target_id,
@@ -1384,6 +1489,7 @@ async def run_prove(
     await GradeEngine.save_record_to_env(workspace, GRADE_RECORD_PATH, record)
     await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
 
+    _raise_native_failure(plan_store, requested)
     return {
         "workflow": "prove",
         "grade": record.grade,

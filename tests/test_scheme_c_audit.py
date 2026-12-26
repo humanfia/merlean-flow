@@ -25,6 +25,7 @@ import os
 import subprocess
 import sys
 import types
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,7 @@ from hmz.sdk.faking import FakeAgentDriver, FakeEnvDriver, run_fake
 
 import __init__ as merlean
 from _core.plan_store import PlanStore
-from _core.research_grade import GradeEngine
+from _core.research_grade import GradeEngine, GradeRecord
 from _seele.runtime import (
     _STOCK_COMPAT_PY_SCRIPT,
     SeeleClient,
@@ -471,7 +472,7 @@ async def test_check1_heavy_interactive_lean_build_catches_scheme_c_and_repairs_
     workspace = FakeEnvDriver(files=initial_files, run=_run_handler)
 
     async def _prover(prompt: str, *, session: Any, **_kw: Any) -> str:
-        assert "SEELE_ENV: SEELE_ENDPOINT=tcp://127.0.0.1:29500" in prompt
+        assert "SEELE_ENV: SEELE_ENDPOINT=tcp://seele.example.invalid:29500" in prompt
         assert "SEELE_STOCK_COMPAT=scheme_c_v3" in prompt
         assert "BUILD_TOOL: lean_build check --file " in prompt
 
@@ -556,7 +557,7 @@ async def test_check1_heavy_interactive_lean_build_catches_scheme_c_and_repairs_
         },
         local=workspace,
         params={
-            "seele_endpoint": "http://127.0.0.1:29500/rpc",
+            "seele_endpoint": "http://seele.example.invalid:29500/rpc",
             "exclude_same_problem": "bench_same_prob",
             "angles": "algebraic-identity",
             "target_files": "Submission.lean",
@@ -611,7 +612,7 @@ async def test_check1_lite_interactive_lean_build_enforces_scheme_c_and_nanoda()
 
         if "seele-stock-check" in sub:
             assert env_map.get("SEELE_CHECK_NANODA") == "1"
-            assert env_map.get("SEELE_ENDPOINT") == "tcp://127.0.0.1:29505"
+            assert env_map.get("SEELE_ENDPOINT") == "tcp://seele.example.invalid:29505"
             src = env.files.get(cert_path, b"").decode("utf-8")
             if "slow_tactic" in src:
                 return ExecResult(
@@ -726,7 +727,7 @@ async def test_check1_lite_interactive_lean_build_enforces_scheme_c_and_nanoda()
         },
         local=lite_ws,
         params={
-            "seele_endpoint": "ws://127.0.0.1:29505/rpc",
+            "seele_endpoint": "ws://seele.example.invalid:29505/rpc",
             "angles": "algebraic-identity",
         },
     )
@@ -952,8 +953,16 @@ async def test_check2_adapted_pass_valid_writeback_persists_stock_native_source_
         signature="lemma helper_goal (n : Nat) : n + 0 = n",
     )
 
-    client = SeeleClient(ws, endpoint="http://127.0.0.1:29510", retry_delay_seconds=0.0)
-    build_res = await heavy._build_node(helper_node, ws, client, plan, {})
+    client = SeeleClient(
+        ws, endpoint="http://seele.example.invalid:29510", retry_delay_seconds=0.0
+    )
+    # Proof paths must never write back an adapted proof. Exercise the
+    # existing diagnostic-only adaptation API separately.
+    rejected = await heavy._build_node(helper_node, ws, client, plan, {})
+    assert rejected.native_failed and not rejected.is_clean_kernel_proof
+    assert await ws.read(helper_node.lean_file) == pre_src.encode()
+    stock_passes = 0
+    build_res = await client.build(helper_node.lean_file, stock=False)
 
     assert build_res.status == "ok"
     assert build_res.is_clean_kernel_proof is True
@@ -1070,7 +1079,7 @@ async def test_check2_adapted_pass_rejects_unsound_or_signature_drifted_writebac
 
     ws = FakeEnvDriver(files={target: pre_src.encode("utf-8")}, run=_run)
     client = SeeleClient(
-        ws, endpoint="tcp://127.0.0.1:29511", stock_compat="scheme_c_v3"
+        ws, endpoint="tcp://seele.example.invalid:29511", stock_compat="scheme_c_v3"
     )
     res = await client.build(target)
 
@@ -1149,7 +1158,7 @@ async def test_check2_adapted_pass_rolls_back_on_failed_second_pass_and_blocks_p
 
     ws = FakeEnvDriver(files={target: pre_src.encode("utf-8")}, run=_run_rollback)
     client = SeeleClient(
-        ws, endpoint="tcp://127.0.0.1:29512", stock_compat="scheme_c_v3"
+        ws, endpoint="tcp://seele.example.invalid:29512", stock_compat="scheme_c_v3"
     )
     res = await client.build(target)
 
@@ -1212,7 +1221,7 @@ async def test_check2_adapted_pass_rolls_back_on_failed_second_pass_and_blocks_p
         ),
     )
     res_sol = await SeeleClient(
-        ws_sol, endpoint="tcp://127.0.0.1:29513", stock_compat="scheme_c_v3"
+        ws_sol, endpoint="tcp://seele.example.invalid:29513", stock_compat="scheme_c_v3"
     ).build("Submission.lean")
     assert res_sol.status == "failed"
     assert "protected" in (res_sol.error or "")
@@ -1227,7 +1236,7 @@ async def test_check2_adapted_pass_rolls_back_on_failed_second_pass_and_blocks_p
     ws_sym = FakeEnvDriver(files={target: pre_src.encode("utf-8")}, run=_run_rollback)
     ws_sym.workdir = str(ws_dir)  # type: ignore[attr-defined]
     res_sym = await SeeleClient(
-        ws_sym, endpoint="tcp://127.0.0.1:29514", stock_compat="scheme_c_v3"
+        ws_sym, endpoint="tcp://seele.example.invalid:29514", stock_compat="scheme_c_v3"
     ).build(target)
     assert res_sym.status == "failed"
     assert "protected or unsafe" in (res_sym.error or "")
@@ -1269,7 +1278,7 @@ async def test_check2_rejects_empty_scheme_c_results_and_missing_stock_verified(
         )
         client = SeeleClient(
             ws,
-            endpoint="http://127.0.0.1:29515",
+            endpoint="http://seele.example.invalid:29515",
             max_infra_retries=1,
             retry_delay_seconds=0.0,
         )
@@ -1287,17 +1296,20 @@ async def test_check2_rejects_empty_scheme_c_results_and_missing_stock_verified(
 @pytest.mark.parametrize(
     ("raw_spec", "expected_cli_prefix"),
     [
-        ("http://127.0.0.1:29520", "tcp://127.0.0.1:29520"),
-        ("http://127.0.0.1:29520/openrpc", "tcp://127.0.0.1:29520"),
+        ("http://seele.example.invalid:29520", "tcp://seele.example.invalid:29520"),
+        (
+            "http://seele.example.invalid:29520/openrpc",
+            "tcp://seele.example.invalid:29520",
+        ),
         ("http://[::1]:29521/rpc", "tcp://[::1]:29521"),
-        ("ws://127.0.0.1:29522/ws", "tcp://127.0.0.1:29522"),
+        ("ws://seele.example.invalid:29522/ws", "tcp://seele.example.invalid:29522"),
         ("https://seele.example.invalid:8443/rpc", "tcp://127.0.0.1:"),
         ("wss://seele.example.invalid:8443/ws", "tcp://127.0.0.1:"),
-        ("tcp://127.0.0.1:29523", "tcp://127.0.0.1:29523"),
+        ("tcp://seele.example.invalid:29523", "tcp://seele.example.invalid:29523"),
         ("unix:///run/seele-test.sock", "unix:///run/seele-test.sock"),
         (
-            "http://127.0.0.1:29524,ws://127.0.0.1:29525/rpc",
-            "tcp://127.0.0.1:29524,tcp://127.0.0.1:29525",
+            "http://seele.example.invalid:29524,ws://seele.example.invalid:29525/rpc",
+            "tcp://seele.example.invalid:29524,tcp://seele.example.invalid:29525",
         ),
     ],
 )
@@ -1321,15 +1333,15 @@ async def test_check3_auto_enables_scheme_c_for_all_live_endpoint_urls(
 
     # Also test `@<endpoint_file>` containing an `http://` URL!
     ep_file = tmp_path / "http.endpoint"
-    ep_file.write_text("http://127.0.0.1:39876/rpc\n", encoding="utf-8")
+    ep_file.write_text("http://seele.example.invalid:39876/rpc\n", encoding="utf-8")
     async with open_seele(ws, seele_endpoint=f"@{ep_file}") as file_client:
         assert file_client.effective_stock_compat == "scheme_c_v3"
-        assert file_client.endpoint == "tcp://127.0.0.1:39876"
+        assert file_client.endpoint == "tcp://seele.example.invalid:39876"
 
     # Also test `@service:custom` returning an `http://` bridge URL!
     class _FakeSvc:
         def __init__(self, name: str) -> None:
-            self.endpoint = "http://127.0.0.1:41998/rpc"
+            self.endpoint = "http://seele.example.invalid:41998/rpc"
 
         async def __aenter__(self) -> _FakeSvc:
             return self
@@ -1347,7 +1359,7 @@ async def test_check3_auto_enables_scheme_c_for_all_live_endpoint_urls(
 
     async with open_seele(ws, seele_endpoint="@service:custom") as svc_client:
         assert svc_client.effective_stock_compat == "scheme_c_v3"
-        assert svc_client.endpoint == "tcp://127.0.0.1:41998"
+        assert svc_client.endpoint == "tcp://seele.example.invalid:41998"
 
 
 async def test_check3_offline_stub_falls_back_only_on_auto_and_tls_bridge_forwards(
@@ -1356,14 +1368,14 @@ async def test_check3_offline_stub_falls_back_only_on_auto_and_tls_bridge_forwar
     """Offline `rc=204` stubs skip only under `auto`, fail closed under explicit `scheme_c_v3`."""
     ws = FakeEnvDriver(run=make_seele_handler(stock_responses=None))
     auto_client = SeeleClient(
-        ws, endpoint="http://127.0.0.1:29530", stock_compat="auto"
+        ws, endpoint="http://seele.example.invalid:29530", stock_compat="auto"
     )
     assert auto_client.effective_stock_compat == "scheme_c_v3"
     ok_auto = await auto_client.build("M.lean")
     assert ok_auto.is_clean_kernel_proof is True
 
     strict_client = SeeleClient(
-        ws, endpoint="http://127.0.0.1:29530", stock_compat="scheme_c_v3"
+        ws, endpoint="http://seele.example.invalid:29530", stock_compat="scheme_c_v3"
     )
     fail_strict = await strict_client.build("M.lean")
     assert fail_strict.status == "failed"
@@ -1569,6 +1581,7 @@ async def test_check4_heavy_root_requires_solution_and_transitive_modules_pass_n
                     "",
                 )
 
+            assert sub[-1] == "1"  # force a fresh NanoDa verdict
             staged_root_snapshots.append(staged_rel)
             root_env_maps.append(env_map)
 
@@ -1687,48 +1700,53 @@ async def test_check4_heavy_root_requires_solution_and_transitive_modules_pass_n
     )
 
     ws = FakeEnvDriver(files=dict(files), run=_run_handler)
-    res = await run_fake(
-        flow,
-        "Prove kZero = 0.",
-        agents={
-            "planner": FakeAgentDriver(
-                reply=lambda p, **_kw: (
-                    spec.model_dump_json()
-                    if ("DECOMPOSE" in p or "FORMAL" in p)
-                    else "NL proof."
-                )
-            ),
-            "explorer": FakeAgentDriver(
-                reply=RoutePitch(
-                    angle="algebraic-identity",
-                    route="rfl",
-                    representation="Nat",
-                    skeleton=["rfl"],
-                    viability="strong",
-                ).model_dump_json()
-            ),
-            "prover": FakeAgentDriver(
-                reply=CompileFixReport(
-                    file="Submission.lean",
-                    decl="root_thm",
-                    result="clean",
-                    summary="Done.",
-                    signature="theorem root_thm : kZero = 0",
-                ).model_dump_json()
-            ),
-            "auditor": FakeAgentDriver(
-                reply=AuditVerdict(
-                    lens="audit", passed=True, summary="Valid."
-                ).model_dump_json()
-            ),
-        },
-        local=ws,
-        params={
-            "seele_endpoint": "http://127.0.0.1:29540",
-            "angles": "algebraic-identity",
-            "max_compile_attempts": 1,
-        },
-    )
+    with (
+        nullcontext()
+        if failure_mode == "ok"
+        else pytest.raises(heavy.NativeVerificationError)
+    ):
+        res = await run_fake(
+            flow,
+            "Prove kZero = 0.",
+            agents={
+                "planner": FakeAgentDriver(
+                    reply=lambda p, **_kw: (
+                        spec.model_dump_json()
+                        if ("DECOMPOSE" in p or "FORMAL" in p)
+                        else "NL proof."
+                    )
+                ),
+                "explorer": FakeAgentDriver(
+                    reply=RoutePitch(
+                        angle="algebraic-identity",
+                        route="rfl",
+                        representation="Nat",
+                        skeleton=["rfl"],
+                        viability="strong",
+                    ).model_dump_json()
+                ),
+                "prover": FakeAgentDriver(
+                    reply=CompileFixReport(
+                        file="Submission.lean",
+                        decl="root_thm",
+                        result="clean",
+                        summary="Done.",
+                        signature="theorem root_thm : kZero = 0",
+                    ).model_dump_json()
+                ),
+                "auditor": FakeAgentDriver(
+                    reply=AuditVerdict(
+                        lens="audit", passed=True, summary="Valid."
+                    ).model_dump_json()
+                ),
+            },
+            local=ws,
+            params={
+                "seele_endpoint": "http://seele.example.invalid:29540",
+                "angles": "algebraic-identity",
+                "max_compile_attempts": 1,
+            },
+        )
 
     assert staged_root_snapshots, "root staging must have run"
     snap = staged_root_snapshots[0]
@@ -1752,8 +1770,10 @@ async def test_check4_heavy_root_requires_solution_and_transitive_modules_pass_n
         assert res["grade"] == "GOLD"
         assert saved_plan.get_node("root").status == "PROVED"
     else:
-        assert res["cone_proved"] is False
-        assert res["grade"] != "GOLD"
+        assert not saved_plan.is_cone_proved("root")
+        assert GradeRecord.model_validate_json(
+            ws.text(heavy.GRADE_RECORD_PATH)
+        ).grade not in {"GOLD", "SILVER"}
         assert saved_plan.get_node("root").status == "FAILED"
 
 
@@ -1839,6 +1859,7 @@ async def test_check4_lite_lake_root_certificate_verifies_solution_and_nanoda(
 
         if "seele-stock-check" in sub:
             assert env_map.get("SEELE_CHECK_NANODA") == "1"
+            assert sub[-1] == "1"  # force a fresh NanoDa verdict
             stage_dir = sub[-2]
             assert f"{stage_dir}/Challenge.lean" not in env.files
             sol_row = _nanoda_pass_row(
@@ -1901,48 +1922,52 @@ async def test_check4_lite_lake_root_certificate_verifies_solution_and_nanoda(
 
         return ExecResult(0, "", "")
 
-    res = await run_fake(
-        flow,
-        "Prove z = 0.",
-        agents={
-            "planner": FakeAgentDriver(reply="By rfl."),
-            "explorer": FakeAgentDriver(
-                reply=RoutePitch(
-                    angle="algebraic-identity",
-                    route="z-rfl",
-                    representation="Nat",
-                    skeleton=["rfl"],
-                    viability="strong",
-                ).model_dump_json()
-            ),
-            "auditor": FakeAgentDriver(
-                reply=AuditVerdict(
-                    lens="skeptic", passed=True, summary="Valid."
-                ).model_dump_json()
-            ),
-            "prover": FakeAgentDriver(
-                reply=CompileFixReport(
-                    file="Submission.lean",
-                    decl="main_t",
-                    result="clean",
-                    summary="Done.",
-                    signature="theorem main_t : z = 0",
-                ).model_dump_json()
-            ),
-        },
-        local=FakeEnvDriver(files=files, run=_run_handler),
-        params={
-            "seele_endpoint": "http://127.0.0.1:29541",
-            "certificate_file": "Submission.lean",
-            "angles": "algebraic-identity",
-        },
-    )
+    ws = FakeEnvDriver(files=files, run=_run_handler)
+    with nullcontext() if nanoda_ok else pytest.raises(heavy.NativeVerificationError):
+        res = await run_fake(
+            flow,
+            "Prove z = 0.",
+            agents={
+                "planner": FakeAgentDriver(reply="By rfl."),
+                "explorer": FakeAgentDriver(
+                    reply=RoutePitch(
+                        angle="algebraic-identity",
+                        route="z-rfl",
+                        representation="Nat",
+                        skeleton=["rfl"],
+                        viability="strong",
+                    ).model_dump_json()
+                ),
+                "auditor": FakeAgentDriver(
+                    reply=AuditVerdict(
+                        lens="skeptic", passed=True, summary="Valid."
+                    ).model_dump_json()
+                ),
+                "prover": FakeAgentDriver(
+                    reply=CompileFixReport(
+                        file="Submission.lean",
+                        decl="main_t",
+                        result="clean",
+                        summary="Done.",
+                        signature="theorem main_t : z = 0",
+                    ).model_dump_json()
+                ),
+            },
+            local=ws,
+            params={
+                "seele_endpoint": "http://seele.example.invalid:29541",
+                "certificate_file": "Submission.lean",
+                "angles": "algebraic-identity",
+            },
+        )
     if nanoda_ok:
         assert res["certificate_passed"] is True
         assert res["grade"] == "SILVER"
     else:
-        assert res["certificate_passed"] is False
-        assert res["grade"] == "BRONZE"
+        assert (
+            GradeRecord.model_validate_json(ws.text(heavy.GRADE_RECORD_PATH)).grade
+            == "BRONZE"
+        )
 
 
 def test_check4_stock_compat_py_script_wires_nanoda_and_modules_into_rpc_params(

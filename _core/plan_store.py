@@ -49,6 +49,7 @@ class PlanNode(BaseModel):
     signature_hash: str | None = None
     type_sha: str | None = None
     proof_hash: str | None = None
+    native_inputs: dict[str, str | None] = Field(default_factory=dict)
     version: int = 1
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -192,6 +193,7 @@ class PlanStore:
             node.signature_hash = signature_hash
 
         node.version += 1
+        node.native_inputs.clear()
         node.proof_hash = None
         node.status = "READY" if self._all_deps_proved(node.deps) else "PENDING"
 
@@ -202,18 +204,39 @@ class PlanStore:
             if dep_node.status in ("PROVED", "IN_PROGRESS", "READY"):
                 dep_node.status = "INVALIDATED"
                 dep_node.proof_hash = None
+                dep_node.native_inputs.clear()
                 invalidated.append(dep_id)
         return sorted(invalidated)
+
+    def invalidate_proofs(self, changed: set[str]) -> set[str]:
+        """Revoke receipts for changed modules and every downstream consumer."""
+        affected = set(changed)
+        for nid in changed:
+            affected.update(self.downstream_dependents(nid))
+        for nid in affected:
+            node = self.get_node(nid)
+            if node.status == "PROVED":
+                node.status = "INVALIDATED"
+            node.proof_hash = None
+            node.native_inputs.clear()
+        return affected
 
     def mark_in_progress(self, node_id: str) -> PlanNode:
         node = self.get_node(node_id)
         node.status = "IN_PROGRESS"
         return node
 
-    def mark_proved(self, node_id: str, *, proof_hash: str | None = None) -> PlanNode:
+    def mark_proved(
+        self,
+        node_id: str,
+        *,
+        proof_hash: str | None = None,
+        native_inputs: dict[str, str | None] | None = None,
+    ) -> PlanNode:
         node = self.get_node(node_id)
         node.status = "PROVED"
         node.proof_hash = proof_hash
+        node.native_inputs = dict(native_inputs or {})
         self._refresh_readiness()
         return node
 
@@ -225,6 +248,7 @@ class PlanStore:
         diagnostics: list[str] | None = None,
     ) -> FailureRecord:
         node = self.get_node(node_id)
+        self.invalidate_proofs({node_id})
         node.status = "FAILED"
         attempt = sum(1 for f in self._graph.failures if f.node_id == node_id) + 1
         record = FailureRecord(

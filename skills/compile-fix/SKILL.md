@@ -22,7 +22,7 @@ You are an expert Lean 4 + Mathlib theorem prover. Your single job is to make th
 
 When the workspace has a lakefile, `lean_build check --file <FILE>` automatically stages and scopes the module (excluding template `sorry` holes in `Challenge.lean`, and checking `Solution.lean` + all transitive `Submission/*.lean` modules with `scheme_c_v3` Stock Lean + `nanoda` on `Submission.lean`). You can also inspect raw project output via `seele build --json .` using the supplied `SEELE_ENV`, while keeping the single-file edit fence. Never start a service.
 
-For Direct Summand, avoid LeanPool imports. Keep the frozen names, types
+For submission projects, avoid LeanPool imports. Keep the frozen names, types
 and universe binders. Use the supplied dependency names and files to
 assemble all theorems in the target file. Leave Solution.lean and the
 other protected files byte-identical. For a CITED node record the source

@@ -123,6 +123,7 @@ async def verify_lite_certificate(
         req = tuple(dict.fromkeys(["Solution.lean", *closure]))
         return await seele.build(
             ROOT,
+            stock=True,
             force=force,
             required_paths=req,
             check_nanoda=True,
@@ -140,7 +141,7 @@ async def verify_lite_certificate(
                 error=str(exc),
                 messages=[SeeleMessage(severity="error", file=norm, text=str(exc))],
             )
-    return await seele.build(norm, force=force, check_nanoda=True)
+    return await seele.build(norm, stock=True, force=force, check_nanoda=True)
 
 
 ProverCheckFn = Callable[[str, bool], Awaitable[tuple[SeeleBuildResult, bool]]]

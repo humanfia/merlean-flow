@@ -111,7 +111,7 @@ def test_online_websearch_preserved_and_deny_paths_narrowing() -> None:
     perm = narrowed_planner._permission
     assert perm.network is True
     assert perm.access("/opt/sibling_benchmarks") == Access.NONE
-    assert perm.access("/opt/sibling_benchmarks/ds/Solution.lean") == Access.NONE
+    assert perm.access("/opt/sibling_benchmarks/example/Solution.lean") == Access.NONE
     assert perm.access(".") == Access.WRITE
     assert perm.access("./Submission.lean") == Access.WRITE
     assert perm.access("./Challenge.lean") == Access.NONE

@@ -359,7 +359,7 @@ class _SeeleParams(FlowParams):
     )
     stock_compat: StockCompatMode = Field(
         default="auto",
-        description="Stock Lean compatibility check mode ('auto' enables scheme_c_v3 across live Seele endpoints, 'scheme_c_v3', or 'off').",
+        description="Diagnostic compatibility mode ('auto', 'scheme_c_v3', or 'off'). Proof acceptance always requires native Scheme C and Stock Lean.",
         json_schema_extra={"section": "Seele"},
     )
     deny_paths: tuple[str, ...] = Field(

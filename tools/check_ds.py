@@ -1,4 +1,4 @@
-"""Run the pinned direct_summand v20 checker on a quiescent workspace.
+"""Run the pinned v20 checker on a quiescent workspace.
 
 Use python3 -I tools/check_ds.py --trusted ABS_DIR --workspace DIR.
 For a child, add --node ID --run-dir EXTERNAL_DIR and optionally
@@ -43,7 +43,7 @@ def _verify_list(base: Path, manifest: Path) -> None:
 def _checker(trusted: Path) -> Imports:
     manifest = trusted / "MANIFEST.sha256"
     if _sha(trusted / "check.sh") != CHECK or _sha(manifest) != MANIFEST:
-        raise ValueError("expected the pinned direct_summand v20-nofloor checker")
+        raise ValueError("expected the pinned v20-nofloor checker")
     _verify_list(trusted, manifest)
     # Use the verified checker's Lean parser, including quoted module names.
     return runpy.run_path(str(trusted / "lotcheck.py"))["lean_imports"]

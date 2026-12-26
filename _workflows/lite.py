@@ -17,7 +17,7 @@ from hmz.flows import (
 
 from _core.plan_store import PlanStore
 from _core.research_grade import GradeEngine, GradeLevel, GradeRecord
-from _seele.runtime import SeeleBuildResult, SeeleClient
+from _seele.runtime import NativeVerificationError, SeeleBuildResult, SeeleClient
 from _workflows.prover_tools import bind_prover_build_context, verify_lite_certificate
 from _workflows.schemas import (
     AuditVerdict,
@@ -212,6 +212,7 @@ async def run_lite(
 
     # Step 4: Optional targeted Seele Lean certificate (upgrades BRONZE -> SILVER, never GOLD)
     certificate_passed = False
+    native_failure = None
     seele_summary: str | None = None
     if (
         skeptic_passed
@@ -265,7 +266,13 @@ async def run_lite(
         ev = grade_engine.verify_seele_evidence(
             build_res, summary=f"targeted Lite certificate: {certificate_file}"
         )
-        certificate_passed = ev.passed
+        certificate_passed = ev.passed and bool(build_res.native_inputs)
+        if (
+            build_res.native_failed
+            or build_res.error_kind == "stale"
+            or (ev.passed and not certificate_passed)
+        ):
+            native_failure = build_res.error or "missing native Stock Lean receipt"
         seele_summary = ev.summary
 
     # Step 5: Record grade (structurally capped at SILVER by GradeEngine)
@@ -285,6 +292,9 @@ async def run_lite(
     )
     await GradeEngine.save_record_to_env(workspace, GRADE_RECORD_PATH, record)
     await plan_store.save_to_env(workspace, PLAN_STORE_PATH)
+
+    if native_failure:
+        raise NativeVerificationError(native_failure)
 
     return {
         "workflow": "lite",

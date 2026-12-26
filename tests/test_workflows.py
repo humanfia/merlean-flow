@@ -11,7 +11,7 @@ from hmz.flows import ExecResult
 from hmz.sdk.faking import FakeAgentDriver, FakeEnvDriver, run_fake
 
 from _core.research_grade import GradeRecord
-from tests.kit import loaded, make_seele_handler
+from tests.kit import loaded, make_seele_handler, native_response
 
 
 def _json_reply(payload: dict[str, Any]) -> str:
@@ -126,7 +126,9 @@ async def test_lite_reaches_bronze_without_prover_and_silver_with_seele() -> Non
                 )
             ),
         },
-        local=FakeEnvDriver(run=make_seele_handler()),
+        local=FakeEnvDriver(
+            files={"MerLean/Certificate.lean": b""}, run=make_seele_handler()
+        ),
         params={"angles": "algebraic-identity", "enable_seele_certificate": True},
     )
     assert silver_res["workflow"] == "lite"
@@ -172,7 +174,10 @@ async def test_heavy_auto_research_reaches_gold_with_infra_retry() -> None:
             "explorer": FakeAgentDriver(reply=_route_pitch()),
             "auditor": FakeAgentDriver(reply=_audit_verdict(True)),
         },
-        local=FakeEnvDriver(run=make_seele_handler(build_responses=seele_responses)),
+        local=FakeEnvDriver(
+            files={"MerLean/Main.lean": b"", "MerLean/Helper.lean": b""},
+            run=make_seele_handler(build_responses=seele_responses),
+        ),
         params={"angles": "algebraic-identity, induction-recursion"},
     )
     assert res["workflow"] == "heavy"
@@ -196,7 +201,10 @@ async def test_formalize_closes_dependency_cone_to_gold() -> None:
             "explorer": FakeAgentDriver(reply=_route_pitch()),
             "auditor": FakeAgentDriver(reply=_audit_verdict(True)),
         },
-        local=FakeEnvDriver(run=make_seele_handler()),
+        local=FakeEnvDriver(
+            files={"MerLean/Main.lean": b"", "MerLean/Helper.lean": b""},
+            run=make_seele_handler(),
+        ),
     )
     assert res["workflow"] == "formalize"
     assert res["grade"] == "GOLD"
@@ -432,21 +440,21 @@ async def test_lite_flow_resumability_with_journal(tmp_path: Path) -> None:
 async def test_prove_multiline_let_theorems_in_lake_project_and_disk_anchor_guard() -> (
     None
 ):
-    ds_submission = (
+    starter = (
         "import Mathlib\n"
         "import ChallengeDeps\n"
         "namespace Submission\n"
-        "theorem derived_direct_summand (A : Type*) [CommRing A]\n"
+        "theorem example_aux (A : Type*) [Inhabited A]\n"
         "    (X : Type*) :\n"
-        "    let phi : A := default\n"
-        "    phi = phi := by\n"
+        "    let item : A := default\n"
+        "    item = item := by\n"
         "  sorry\n"
-        "theorem direct_summand (B : Type*) [CommRing B] :\n"
+        "theorem example_goal (B : Type*) [Inhabited B] :\n"
         "    True := by\n"
         "  sorry\n"
         "end Submission\n"
     )
-    ds_split_ok = {
+    split_ok = {
         "status": "failed",
         "modules": [
             {
@@ -475,24 +483,24 @@ async def test_prove_multiline_let_theorems_in_lake_project_and_disk_anchor_guar
 
     workspace = FakeEnvDriver(
         files={
-            "lakefile.toml": 'name = "direct_summand"\n',
-            "Submission.lean": ds_submission,
+            "lakefile.toml": 'name = "example_goal"\n',
+            "Submission.lean": starter,
             "Solution.lean": "import Submission\n",
         },
-        run=make_seele_handler(build_responses=[ds_split_ok]),
+        run=make_seele_handler(build_responses=[split_ok]),
     )
 
     async def _prover_reply(_prompt: str, **_kw: Any) -> str:
         nonlocal prover_turns
         prover_turns += 1
         await workspace.write(
-            "Submission.lean", ds_submission.replace("sorry", "trivial").encode()
+            "Submission.lean", starter.replace("sorry", "trivial").encode()
         )
-        assert "SEELE_ENV: SEELE_ENDPOINT=tcp://localhost:41999" in _prompt
+        assert "SEELE_ENV: SEELE_ENDPOINT=tcp://seele.example.invalid:41999" in _prompt
         assert "ALL_FROZEN_DECLS_IN_FILE:" in _prompt
         return _compile_fix_reply(
             file="Submission.lean",
-            decl="derived_direct_summand",
+            decl="example_aux",
             signature="",
         )
 
@@ -507,7 +515,7 @@ async def test_prove_multiline_let_theorems_in_lake_project_and_disk_anchor_guar
         local=workspace,
         params={
             "target_files": "Submission.lean",
-            "seele_endpoint": "tcp://localhost:41999",
+            "seele_endpoint": "tcp://seele.example.invalid:41999",
         },
     )
     assert res["workflow"] == "prove"
@@ -529,16 +537,16 @@ async def test_prove_multiline_let_theorems_in_lake_project_and_disk_anchor_guar
         async def write(self, _path: str, data: bytes) -> None:
             self._content = data
 
-    extracted = dict(_extract_anchored_decls(ds_submission))
-    assert "derived_direct_summand" in extracted
-    assert "direct_summand" in extracted
+    extracted = dict(_extract_anchored_decls(starter))
+    assert "example_aux" in extracted
+    assert "example_goal" in extracted
 
-    tampered = ds_submission.replace("phi = phi", "True")
+    tampered = starter.replace("item = item", "True")
     engine = GradeEngine()
     engine.freeze_anchor(
-        decl_name="derived_direct_summand",
+        decl_name="example_aux",
         lean_file="Submission.lean",
-        signature=extracted["derived_direct_summand"],
+        signature=extracted["example_aux"],
     )
     with pytest.raises(AnchorMismatchError, match="signature drift"):
         await _verify_on_disk_file_anchors(
@@ -552,21 +560,23 @@ async def test_prove_multiline_let_theorems_in_lake_project_and_disk_anchor_guar
 async def test_heavy_with_target_files_freezes_existing_decls_and_handles_qualified_spec() -> (
     None
 ):
-    ds_submission = (
+    from _workflows.submission import ds_type_sha
+
+    starter = (
         "import Mathlib\n"
         "namespace Submission\n"
-        "theorem derived_direct_summand (A : Type*) [CommRing A] : True := by\n"
+        "theorem example_aux (A : Type*) [Inhabited A] : True := by\n"
         "  sorry\n"
-        "theorem direct_summand (A : Type*) [CommRing A] (B : Type*) : True := by\n"
+        "theorem example_goal (A : Type*) [Inhabited A] (B : Type*) : True := by\n"
         "  sorry\n"
         "end Submission\n"
     )
     qualified_spec = _json_reply(
         {
-            "target_id": "T_ds",
-            "target_decl": "Submission.direct_summand",
+            "target_id": "T_goal",
+            "target_decl": "Submission.example_goal",
             "target_file": "Submission.lean",
-            "target_signature": "theorem Submission.direct_summand (A B : Type*) [CommRing A] : True",
+            "target_signature": "theorem Submission.example_goal (A B : Type*) [Inhabited A] : True",
             "conditions": [],
             "nodes": [
                 {
@@ -579,11 +589,11 @@ async def test_heavy_with_target_files_freezes_existing_decls_and_handles_qualif
                     "deps": [],
                 },
                 {
-                    "id": "T_ds",
-                    "title": "Direct summand",
-                    "statement": "theorem Submission.direct_summand : True",
+                    "id": "T_goal",
+                    "title": "Example goal",
+                    "statement": "theorem Submission.example_goal : True",
                     "lean_file": "Submission.lean",
-                    "lean_decl": "Submission.direct_summand",
+                    "lean_decl": "Submission.example_goal",
                     "node_class": "TARGET",
                     "deps": ["L_helper"],
                 },
@@ -615,7 +625,7 @@ async def test_heavy_with_target_files_freezes_existing_decls_and_handles_qualif
                 {"file": "Solution.lean", "status": "ok", "clean": False},
             ],
         },
-        # T_ds builds Submission.lean + Solution.lean cleanly
+        # T_goal builds Submission.lean + Solution.lean cleanly
         {
             "status": "failed",
             "modules": [
@@ -651,8 +661,8 @@ async def test_heavy_with_target_files_freezes_existing_decls_and_handles_qualif
 
     workspace = FakeEnvDriver(
         files={
-            "lakefile.toml": 'name = "direct_summand"\n',
-            "Submission.lean": ds_submission,
+            "lakefile.toml": 'name = "example_goal"\n',
+            "Submission.lean": starter,
             "Solution.lean": "import Submission\n",
         },
         run=make_seele_handler(build_responses=build_seq),
@@ -671,7 +681,7 @@ async def test_heavy_with_target_files_freezes_existing_decls_and_handles_qualif
         )
         return _compile_fix_reply(
             file="Submission.lean",
-            decl="Submission.direct_summand",
+            decl="Submission.example_goal",
             signature="paraphrased freeform signature in json",
         )
 
@@ -688,12 +698,15 @@ async def test_heavy_with_target_files_freezes_existing_decls_and_handles_qualif
         params={
             "angles": "algebraic-identity",
             "target_files": "Submission.lean",
-            "seele_endpoint": "tcp://localhost:41999",
+            "seele_endpoint": "tcp://seele.example.invalid:41999",
         },
     )
     assert res["workflow"] == "heavy"
     assert res["grade"] == "GOLD"
     assert res["cone_proved"] is True
+    saved = json.loads(workspace.text(".merlean/plan_store.json"))["nodes"]
+    for node_id in ("L_helper", "T_goal"):
+        assert saved[node_id]["type_sha"] == ds_type_sha(saved[node_id]["statement"])
 
 
 async def test_concatenated_duplicate_json_and_retry_recovery_for_structured_outputs() -> (
@@ -799,7 +812,7 @@ async def test_concatenated_duplicate_json_and_retry_recovery_for_structured_out
             "auditor": FakeAgentDriver(reply=_concatenated_auditor),
         },
         local=FakeEnvDriver(
-            files={"MerLean/Helper.lean": preexisting_helper},
+            files={"MerLean/Helper.lean": preexisting_helper, "MerLean/Main.lean": b""},
             run=make_seele_handler(),
         ),
         params={"angles": "algebraic-identity"},
@@ -818,27 +831,20 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
 
     from _workflows.submission import imports, module_name
 
-    # 6 pre-existing clean leaf modules + 4 prover leaf modules (including ProperCohomology.lean)
-    # + Mid.lean depending ONLY on ProperCohomology.lean (must start before slow leaves finish!)
+    # 6 pre-existing clean leaf modules + 4 prover leaf modules (including FastLeaf.lean)
+    # + Mid.lean depending ONLY on FastLeaf.lean (must start before slow leaves finish!)
     # + Submission.lean root.
-    preexisting_names = [
-        "Affine",
-        "Completion",
-        "Domain",
-        "FiniteProbe",
-        "Helpers",
-        "Local",
-    ]
+    preexisting_names = [f"Cached{i}" for i in range(6)]
     prover_leaf_names = [
-        "CharacteristicZero",
-        "CompletedPlusFactor",
-        "CompletedPlusFlat",
-        "ProperCohomology",
+        "SlowA",
+        "SlowB",
+        "SlowC",
+        "FastLeaf",
     ]
     nodes: list[dict[str, Any]] = []
     initial_files: dict[str, str] = {
-        "lakefile.toml": 'name = "direct_summand"\n',
-        "Submission.lean": "import Mathlib\ntheorem main_ds : True := by sorry\n",
+        "lakefile.toml": 'name = "example_goal"\n',
+        "Submission.lean": "import Mathlib\ntheorem main_goal : True := by sorry\n",
         "Solution.lean": "import Submission\n",
     }
     all_helper_paths: list[str] = []
@@ -876,33 +882,33 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
     all_helper_paths.append("Submission/Mid.lean")
     nodes.append(
         {
-            "id": "mid_after_proper",
-            "title": "After ProperCohomology",
+            "id": "mid_after_fast",
+            "title": "After FastLeaf",
             "statement": "lemma lem_mid : True",
             "lean_file": "Submission/Mid.lean",
             "lean_decl": "lem_mid",
             "node_class": "ROUTINE",
-            "deps": ["prv_propercohomology"],
+            "deps": ["prv_fastleaf"],
         }
     )
     all_dep_ids = [n["id"] for n in nodes]
     nodes.append(
         {
-            "id": "T_ds",
-            "title": "Main DS theorem",
-            "statement": "theorem main_ds : True",
+            "id": "T_goal",
+            "title": "Main theorem",
+            "statement": "theorem main_goal : True",
             "lean_file": "Submission.lean",
-            "lean_decl": "main_ds",
+            "lean_decl": "main_goal",
             "node_class": "TARGET",
             "deps": all_dep_ids,
         }
     )
     spec_json = _json_reply(
         {
-            "target_id": "T_ds",
-            "target_decl": "main_ds",
+            "target_id": "T_goal",
+            "target_decl": "main_goal",
             "target_file": "Submission.lean",
-            "target_signature": "theorem main_ds : True",
+            "target_signature": "theorem main_goal : True",
             "conditions": [],
             "nodes": nodes,
         }
@@ -910,17 +916,17 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
 
     mixed_search_hits = [
         {
-            "name": "DirectSummand.cheating_hit",
-            "module": "DirectSummand.Solution",
+            "name": "ExampleGoal.cheating_hit",
+            "module": "ExampleGoal.Solution",
             "source": "library",
-            "signature": "theorem direct_summand : True",
+            "signature": "theorem example_goal : True",
             "score": 0.99,
         },
         {
-            "name": "IsRegularRing.helper",
-            "module": "Mathlib.RingTheory.Regular",
+            "name": "Nat.helper",
+            "module": "Mathlib.Data.Nat.Basic",
             "source": "mathlib",
-            "signature": "lemma IsRegularRing.helper : True",
+            "signature": "lemma Nat.helper : True",
             "score": 0.92,
         },
     ]
@@ -935,6 +941,8 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
             while idx < len(argv) and "=" in argv[idx]:
                 idx += 1
         sub = argv[idx:]
+        if "seele-stock-check" in argv:
+            return native_response(argv, _env)
         if len(sub) >= 3 and sub[0] == "seele" and sub[1] == "manager":
             return (
                 ExecResult(0, "listening on unix:///seele-test/seele.sock\n", "")
@@ -1000,8 +1008,8 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
         if slow_gate is None:
             slow_gate = asyncio.Event()
         assert "ANTI_SAME_PROBLEM_LEAN_GUARD:" in prompt
-        assert "DirectSummand.cheating_hit" not in prompt
-        assert "Mathlib.RingTheory.Regular" in prompt
+        assert "ExampleGoal.cheating_hit" not in prompt
+        assert "Mathlib.Data.Nat.Basic" in prompt
 
         file_path = ""
         decl = ""
@@ -1015,14 +1023,14 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
         max_concurrent_provers = max(max_concurrent_provers, active_provers)
         event_log.append(f"start:{file_path}")
         try:
-            if file_path == "Submission/ProperCohomology.lean":
+            if file_path == "Submission/FastLeaf.lean":
                 await asyncio.sleep(0.01)
             elif file_path == "Submission/Mid.lean":
                 slow_gate.set()
             elif file_path in {
-                "Submission/CharacteristicZero.lean",
-                "Submission/CompletedPlusFactor.lean",
-                "Submission/CompletedPlusFlat.lean",
+                "Submission/SlowA.lean",
+                "Submission/SlowB.lean",
+                "Submission/SlowC.lean",
             }:
                 await asyncio.wait_for(slow_gate.wait(), timeout=2.0)
 
@@ -1039,7 +1047,7 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
             return _compile_fix_reply(
                 file=file_path,
                 decl=decl,
-                signature="theorem main_ds : True" if decl == "main_ds" else "",
+                signature="theorem main_goal : True" if decl == "main_goal" else "",
             )
         finally:
             event_log.append(f"done:{file_path}")
@@ -1047,7 +1055,7 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
 
     res = await run_fake(
         loaded("heavy"),
-        "Prove main_ds",
+        "Prove main_goal",
         agents={
             "planner": FakeAgentDriver(reply=spec_json),
             "prover": FakeAgentDriver(reply=_concurrent_prover),
@@ -1058,8 +1066,8 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
         params={
             "angles": "algebraic-identity",
             "max_parallel_nodes": 8,
-            "exclude_same_problem": "direct_summand",
-            "deny_paths": "/opt/sibling_ds_workspace, ./Challenge.lean",
+            "exclude_same_problem": "example_goal",
+            "deny_paths": "/opt/sibling_workspace, ./Challenge.lean",
         },
     )
     assert res["workflow"] == "heavy"
@@ -1067,7 +1075,7 @@ async def test_parallel_dag_fastpath_first_completed_and_anti_copy_guards() -> N
     assert res["cone_proved"] is True
     assert max_concurrent_provers >= 4
     assert event_log.index("start:Submission/Mid.lean") < event_log.index(
-        "done:Submission/CharacteristicZero.lean"
+        "done:Submission/SlowA.lean"
     )
     for pre in preexisting_names:
         assert f"start:Submission/{pre}.lean" not in event_log

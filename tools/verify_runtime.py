@@ -1,4 +1,4 @@
-"""Offline preflight for the installed DS service and client.
+"""Offline preflight for the installed service and client.
 
 Run with the release's .venv/bin first on PATH and its Python interpreter.
 Do not reinstall the archived Seele wheel or put loose seele/src on PYTHONPATH.

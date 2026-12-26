@@ -1,4 +1,4 @@
-"""Offline checks for the official DS wrapper. No compiler or service is used."""
+"""Offline checks for the official checker wrapper. No compiler or service is used."""
 
 from __future__ import annotations
 

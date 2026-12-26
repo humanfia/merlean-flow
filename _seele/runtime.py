@@ -32,6 +32,8 @@ from urllib.parse import urlsplit
 from hmz.flows import EnvError, EnvFileNotFound, EnvPool, ShellEnvMixin
 from pydantic import BaseModel, Field, StrictBool, model_validator
 
+from _seele import native
+
 STANDARD_LEAN_AXIOMS: frozenset[str] = frozenset(
     {"propext", "Classical.choice", "Quot.sound"}
 )
@@ -571,6 +573,10 @@ class SeeleBuildResult(BaseModel):
     clean: StrictBool | None = None
     retryable: StrictBool | None = None
     attempts: int = 1
+    # Only populated locally after both the source-bound service verdict and
+    # the independent compiler run. Never deserialize this evidence from RPC.
+    native_inputs: native.Inputs = Field(default_factory=dict)
+    native_failed: bool = False
     adapted_files: dict[str, str] = Field(default_factory=dict, exclude=True)
     scheme_c_results: dict[str, dict[str, Any]] = Field(
         default_factory=dict, exclude=True
@@ -663,6 +669,35 @@ class SeeleBuildResult(BaseModel):
             and not self.has_sorry_or_admit
             and not self.non_standard_axioms
         )
+
+
+class NativeVerificationError(RuntimeError):
+    """A native check failed after the workspace was saved."""
+
+
+def _native_error(error: str) -> SeeleBuildResult:
+    return SeeleBuildResult(
+        status="failed",
+        error_kind="verdict",
+        clean=False,
+        error=error,
+        native_failed=True,
+    )
+
+
+def _compat_result(
+    primary: SeeleBuildResult,
+    verdict: SeeleBuildResult | None,
+    *,
+    stock: bool,
+) -> SeeleBuildResult:
+    if verdict is None:
+        if stock:
+            return _native_error("missing mandatory Scheme C Stock Lean verdict")
+        return primary
+    if stock and not verdict.is_clean_kernel_proof:
+        verdict.native_failed = True
+    return verdict
 
 
 class SeeleSearchHit(BaseModel):
@@ -1364,6 +1399,7 @@ class SeeleClient:
         self.exclude_same_problem: str = exclude_same_problem.strip()
         self.stock_compat: StockCompatMode = _normalize_stock_compat(stock_compat)
         self._service_backed = service_backed
+        self._native_lock = asyncio.Lock()
         self._is_lake_project: bool | None = None
 
     @property
@@ -1670,7 +1706,15 @@ class SeeleClient:
                 }
             )
         else:
-            stock_mods = [target_mod]
+            stock_mods = sorted(
+                {
+                    target_mod,
+                    *(
+                        p.removeprefix("./").removesuffix(".lean").replace("/", ".")
+                        for p in required_paths
+                    ),
+                }
+            )
         return stage_dir, tuple(stock_mods)
 
     @staticmethod
@@ -2355,7 +2399,14 @@ class SeeleClient:
                     )
                 )
             elif norm_path.endswith(".lean"):
-                fallback_mods = (norm_path.removesuffix(".lean").replace("/", "."),)
+                fallback_mods = tuple(
+                    sorted(
+                        {
+                            p.removeprefix("./").removesuffix(".lean").replace("/", ".")
+                            for p in (norm_path, *required_paths)
+                        }
+                    )
+                )
             raw_res = await self._exec_stock_compat_with_retries(
                 ".",
                 force=force,
@@ -2407,6 +2458,95 @@ class SeeleClient:
         self,
         path: str,
         *,
+        stock: bool = False,
+        force: bool = False,
+        required_paths: tuple[str, ...] = (),
+        timeout: float = 600.0,
+        check_nanoda: bool = False,
+    ) -> SeeleBuildResult:
+        """Use stock=True for proofs. The RPC spelling is stock_compat_mode.
+
+        Diagnostic calls can still request the legacy compatibility behavior.
+        Only an unchanged native pass plus the workspace compiler earns a receipt.
+        """
+        target = path.strip().removeprefix("./")
+        try:
+            if stock:
+                if target == "Challenge.lean":
+                    return _native_error("the template is not a proof target")
+                check_nanoda = check_nanoda or target in native.ROOTS
+                inputs = await native.snapshot(
+                    self._env, target, required_paths, _extract_local_imports
+                )
+                self._is_lake_project = bool(
+                    inputs["lakefile.toml"] or inputs["lakefile.lean"]
+                )
+                if inputs["lakefile.toml"] and not inputs["lake-manifest.json"]:
+                    config = tomllib.loads(
+                        await self._read_env_text("lakefile.toml") or ""
+                    )
+                    if config.get("require"):
+                        return _native_error("missing pinned lake-manifest.json")
+            result = await self._build_with_compat(
+                path,
+                stock=stock,
+                force=force,
+                required_paths=required_paths,
+                timeout=timeout,
+                check_nanoda=check_nanoda,
+            )
+            if not stock:
+                return result
+            if not result.is_clean_kernel_proof:
+                if result.scheme_c_results or result.has_infra_fault:
+                    result.native_failed = True
+                return result
+            if (
+                not result.scheme_c_results.keys() - {"Challenge"}
+                or result.adapted_files
+            ):
+                return _native_error(
+                    f"missing unmodified Stock Lean evidence for {target}"
+                )
+            project = await self._detect_lake_project()
+            for name, row in result.scheme_c_results.items():
+                if name == "Challenge":
+                    continue
+                file = name.replace(".", "/") + ".lean"
+                if not project:
+                    file = target
+                digest = inputs.get(file)
+                if (
+                    row.get("status") != "native_pass"
+                    or row.get("stock_verified") is not True
+                    or row.get("source_modified") is not False
+                    or not digest
+                    or row.get("pre_sha256") != digest
+                    or row.get("post_sha256") != digest
+                    or (check_nanoda and file == target and not _row_nanoda_ok(row))
+                ):
+                    return _native_error(f"Stock Lean source mismatch for {file}")
+            async with self._native_lock:
+                error = await native.compile_native(self._env, target, inputs, timeout)
+            if error:
+                return _native_error(error)
+            if inputs != await native.fingerprints(self._env, set(inputs)):
+                return SeeleBuildResult(
+                    status="failed",
+                    error_kind="stale",
+                    error=f"inputs changed during build of {target}",
+                )
+            return result.model_copy(update={"native_inputs": inputs})
+        except (EnvError, OSError, ValueError, TimeoutError) as exc:
+            if not stock:
+                raise
+            return _native_error(f"Stock Lean unavailable for {target}: {exc}")
+
+    async def _build_with_compat(
+        self,
+        path: str,
+        *,
+        stock: bool,
         force: bool = False,
         required_paths: tuple[str, ...] = (),
         timeout: float = 600.0,
@@ -2430,9 +2570,8 @@ class SeeleClient:
             primary = await self._exec_build_with_retries(
                 path, force=force, timeout=timeout
             )
-            if (
-                primary.is_clean_kernel_proof
-                and self.effective_stock_compat == "scheme_c_v3"
+            if primary.is_clean_kernel_proof and (
+                stock or self.effective_stock_compat == "scheme_c_v3"
             ):
                 stock_res = await self._run_stock_compat_check(
                     path,
@@ -2444,12 +2583,9 @@ class SeeleClient:
                     force=force,
                     timeout=timeout,
                     check_nanoda=check_nanoda,
+                    allow_writeback=not stock,
                 )
-                if stock_res is not None:
-                    if not stock_res.is_clean_kernel_proof:
-                        return stock_res
-                    if stock_res.adapted_files:
-                        return stock_res
+                return _compat_result(primary, stock_res, stock=stock)
             return primary
 
         lake_cfg: dict[str, Any] | None = None
@@ -2501,9 +2637,8 @@ class SeeleClient:
                         required_paths=required_paths,
                         stage_dir=stage_dir,
                     )
-                    if (
-                        staged_res.is_clean_kernel_proof
-                        and self.effective_stock_compat == "scheme_c_v3"
+                    if staged_res.is_clean_kernel_proof and (
+                        stock or self.effective_stock_compat == "scheme_c_v3"
                     ):
                         stock_res = await self._run_stock_compat_check(
                             norm_path,
@@ -2515,13 +2650,10 @@ class SeeleClient:
                             force=force,
                             timeout=timeout,
                             check_nanoda=check_nanoda,
+                            allow_writeback=not stock,
                             existing_stage=(stage_dir, stock_mods),
                         )
-                        if stock_res is not None:
-                            if not stock_res.is_clean_kernel_proof:
-                                return stock_res
-                            if stock_res.adapted_files:
-                                return stock_res
+                        return _compat_result(staged_res, stock_res, stock=stock)
                     return staged_res
                 finally:
                     with suppress(Exception):
@@ -2534,9 +2666,8 @@ class SeeleClient:
             scope_path=norm_path,
             required_paths=required_paths,
         )
-        if (
-            root_res.is_clean_kernel_proof
-            and self.effective_stock_compat == "scheme_c_v3"
+        if root_res.is_clean_kernel_proof and (
+            stock or self.effective_stock_compat == "scheme_c_v3"
         ):
             stock_res = await self._run_stock_compat_check(
                 norm_path,
@@ -2548,12 +2679,9 @@ class SeeleClient:
                 force=force,
                 timeout=timeout,
                 check_nanoda=check_nanoda,
+                allow_writeback=not stock,
             )
-            if stock_res is not None:
-                if not stock_res.is_clean_kernel_proof:
-                    return stock_res
-                if stock_res.adapted_files:
-                    return stock_res
+            return _compat_result(root_res, stock_res, stock=stock)
         return root_res
 
     async def search(
@@ -2637,6 +2765,8 @@ class SeeleClient:
                 error=f"missing or invalid seele build JSON (rc={returncode}): {stderr.strip()[-500:]}",
                 attempts=attempt,
             )
+        result.native_inputs = {}
+        result.native_failed = False
         result.attempts = attempt
         stock = payload.get("scheme_c_results", {})
         if (

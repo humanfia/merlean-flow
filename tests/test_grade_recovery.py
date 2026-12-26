@@ -1,4 +1,4 @@
-"""Regression checks for DS grade selection when only helpers compile."""
+"""Regression checks for grade selection when only helpers compile."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ def test_ok_status_alone_cannot_certify_a_grade(
 @pytest.mark.parametrize(
     ("root_ok", "failed_lens", "expected"),
     [
-        (False, "all", "UNGRADED"),  # DS: child success, root open, four rejections
+        (False, "all", "UNGRADED"),  # child success, root open, four rejections
         (True, "skeptic", "UNGRADED"),
         (True, "malformed", "UNGRADED"),
         (False, "math", "UNGRADED"),  # helper alone cannot certify the target

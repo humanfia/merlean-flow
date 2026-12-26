@@ -58,7 +58,7 @@ def mask_lean(text: str, *, strings: bool = True) -> str:
 
 
 def ds_type_sha(statement: str) -> str:
-    """HMZProver's type key, frozen in the DS challenge context."""
+    """HMZProver's type key, frozen in the submission context."""
     body = json.dumps(
         {"imports": ["ChallengeDeps", "Mathlib"], "statement": statement},
         sort_keys=True,

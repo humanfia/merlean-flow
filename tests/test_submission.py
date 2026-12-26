@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from typing import Any
 
@@ -185,6 +186,10 @@ async def test_parallel_children_and_root_repair_with_real_scoping(monkeypatch):
 
     async def run(cmd, *_):
         argv = getattr(cmd, "argv", cmd)
+        if "seele-stock-check" in argv:
+            from tests.kit import native_response
+
+            return native_response(argv, ws)
         if "build" not in argv:
             return ExecResult(0, "[]", "")
         assert argv[-1] == "."
@@ -295,7 +300,7 @@ async def test_failed_node_gets_one_budget_per_dispatch(monkeypatch):
         store.add_node(
             name, title=name, statement="True", lean_file=f"{name}.lean", deps=deps
         )
-    ws = FakeEnvDriver()
+    ws = FakeEnvDriver(files={n.lean_file: b"" for n in store.nodes.values()})
     calls = []
 
     async def prove(node, **kw):
@@ -303,7 +308,11 @@ async def test_failed_node_gets_one_budget_per_dispatch(monkeypatch):
         if node.id == "stuck":
             store.mark_failed(node.id, reason="spent")
             return False
-        store.mark_proved(node.id)
+        store.mark_proved(
+            node.id,
+            proof_hash="test",
+            native_inputs={node.lean_file: hashlib.sha256(b"").hexdigest()},
+        )
         return True
 
     monkeypatch.setattr(heavy, "_prove_node_with_fence", prove)
