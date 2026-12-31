@@ -168,7 +168,7 @@ def narrow_agent_deny_paths[TAgent: Agent](
     if not isinstance(base_perm, Permission):
         base_perm = getattr(
             agent,
-            "_permission",
+            "permission",
             Permission(preset="workspace-write", network=True),
         )
     inherited = extract_deny_paths(base_perm)
@@ -192,21 +192,21 @@ def narrow_agent_deny_paths[TAgent: Agent](
 class _DenyPathsAgentMixin:
     """Role helpers exposing ``deny_paths`` and ``with_deny_paths`` without extra role fields."""
 
-    _permission: Permission
+    permission: Permission
 
     @property
     def deny_paths(self) -> tuple[str, ...]:
         grant = getattr(self, "grant", None)
         perm = getattr(grant, "permission", None)
         return extract_deny_paths(
-            perm if isinstance(perm, Permission) else getattr(self, "_permission", None)
+            perm if isinstance(perm, Permission) else getattr(self, "permission", None)
         )
 
     @classmethod
     def permission_for(cls, *, deny_paths: Sequence[str] = ()) -> Permission:
         base = getattr(
             cls,
-            "_permission",
+            "permission",
             Permission(preset="workspace-write", network=True),
         )
         return permission_with_deny_paths(
@@ -218,43 +218,43 @@ class _DenyPathsAgentMixin:
     @classmethod
     def with_deny_paths(cls, *deny_paths: str) -> type[Self]:
         perm = cls.permission_for(deny_paths=deny_paths)
-        return type(cls.__name__, (cls,), {"_permission": perm})
+        return type(cls.__name__, (cls,), {"permission": perm})
 
 
 class Planner(_DenyPathsAgentMixin, Agent):
     """Plans proof DAGs and drafts natural-language proofs; never records GOLD."""
 
-    _permission = Permission(preset="workspace-write", network=True)
-    _skills = ("nl-prover", "route-scout")
+    permission = Permission(preset="workspace-write", network=True)
+    skills = ("nl-prover", "route-scout")
 
 
 class Prover(_DenyPathsAgentMixin, Agent):
     """Runs compile-fix on assigned Lean 4 files backed by Seele + scheme_c_v3 build/search."""
 
-    _permission = Permission(preset="workspace-write", network=True)
-    _skills = ("compile-fix",)
-    _clis = (LEAN_BUILD_CLI,)
+    permission = Permission(preset="workspace-write", network=True)
+    skills = ("compile-fix",)
+    tools = (LEAN_BUILD_CLI,)
 
 
 class Explorer(_DenyPathsAgentMixin, Agent):
     """Read-only research scout for literature, Mathlib search, and route pitching."""
 
-    _permission = Permission(preset="read-only", network=True)
-    _skills = ("explore", "route-scout")
+    permission = Permission(preset="read-only", network=True)
+    skills = ("explore", "route-scout")
 
 
 class Auditor(_DenyPathsAgentMixin, Agent):
     """Cold-start read-only referee for Faithfulness, Math, Decomposition, and Skeptic checks."""
 
-    _permission = Permission(preset="read-only", network=True)
-    _skills = ("skeptic",)
+    permission = Permission(preset="read-only", network=True)
+    skills = ("skeptic",)
 
 
 class Writer(_DenyPathsAgentMixin, Agent):
     """Isolated manuscript author; narrowed to read-only in audit mode."""
 
-    _permission = Permission(preset="workspace-write", network=True)
-    _skills = ("paper-writing",)
+    permission = Permission(preset="workspace-write", network=True)
+    skills = ("paper-writing",)
 
 
 class LiteAgents(AgentCollection):

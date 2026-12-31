@@ -1,4 +1,4 @@
-"""Interactive ``lean_build`` FakeCli tool and shared certificate verifier for Prover turns.
+"""Interactive ``lean_build`` ReflectiveTool and shared certificate verifier for Prover turns.
 
 Ensures interactive prover compile-fix loops in ``heavy``, ``formalize``, ``prove``,
 and ``lite`` run the exact same ``scheme_c_v3`` Stock Lean (+ ``nanoda`` on root /
@@ -15,7 +15,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
-from hmz.flows import EnvFileNotFound, FakeCli, FakeCommand
+from hmz.flows import EnvFileNotFound, ReflectiveCommand, ReflectiveTool
 from pydantic import BaseModel, Field
 
 from _seele.runtime import (
@@ -273,21 +273,22 @@ async def _handle_lean_build_search(args: LeanBuildSearchArgs) -> dict[str, Any]
     return payload
 
 
-LEAN_BUILD_CLI = FakeCli(
+LEAN_BUILD_CLI = ReflectiveTool(
     "lean_build",
     (
         "Verify Lean 4 files through MerLean's Seele + scheme_c_v3 Stock Lean v4.36.0 "
         "compatibility gate (+ nanoda kernel check on root/certificate targets) and "
         "search Mathlib declarations."
     ),
-    (
-        FakeCommand(
+    mode="cli",
+    commands=(
+        ReflectiveCommand(
             "check",
             "Compile and verify a Lean 4 file with scheme_c_v3 Stock Lean (+ nanoda on root/certificate).",
             _handle_lean_build_check,
             LeanBuildCheckArgs,
         ),
-        FakeCommand(
+        ReflectiveCommand(
             "search",
             "Search Mathlib and permitted Seele declarations with benchmark anti-copy filtering.",
             _handle_lean_build_search,

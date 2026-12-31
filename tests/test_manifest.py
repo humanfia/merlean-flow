@@ -103,12 +103,12 @@ def test_online_websearch_preserved_and_deny_paths_narrowing() -> None:
     from __init__ import Auditor, Explorer, Planner, Prover, Writer
 
     for role_cls in (Planner, Prover, Explorer, Auditor, Writer):
-        assert role_cls._permission.network is True
+        assert role_cls.permission.network is True
 
     narrowed_planner = Planner.with_deny_paths(
         "/opt/sibling_benchmarks", "./Challenge.lean"
     )
-    perm = narrowed_planner._permission
+    perm = narrowed_planner.permission
     assert perm.network is True
     assert perm.access("/opt/sibling_benchmarks") == Access.NONE
     assert perm.access("/opt/sibling_benchmarks/example/Solution.lean") == Access.NONE
