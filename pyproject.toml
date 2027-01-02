@@ -1,6 +1,6 @@
 [project]
 name = "merlean-flow"
-version = "1.0.0"
+version = "1.1.0"
 description = "MerLean 2.0 (Lite, Heavy, Paper-writing) as Humanize flows backed by Seele."
 readme = "README.md"
 requires-python = ">=3.13"
