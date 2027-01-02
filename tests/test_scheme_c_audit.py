@@ -737,13 +737,10 @@ async def test_check1_lite_interactive_lean_build_enforces_scheme_c_and_nanoda()
 
 
 def test_check1_prover_cli_wiring_preserves_deny_paths_and_non_tool_harnesses() -> None:
-    """`Prover` uses `FakeCli` (`_clis`) rather than `FakeToolAgentMixin` so all harnesses work."""
-    from hmz.flows import FakeToolAgentMixin
-
-    assert FakeToolAgentMixin not in merlean.Prover.__mro__
-    assert any(cli.name == "lean_build" for cli in merlean.Prover._clis)
+    """`Prover` hands out `lean_build` in `cli` mode rather than `mcp` so all harnesses work."""
+    assert [(t.name, t.mode) for t in merlean.Prover.tools] == [("lean_build", "cli")]
     narrowed = merlean.Prover.with_deny_paths(("/restricted/bench",))
-    assert any(cli.name == "lean_build" for cli in narrowed._clis)
+    assert [(t.name, t.mode) for t in narrowed.tools] == [("lean_build", "cli")]
 
 
 # ---------------------------------------------------------------------------
